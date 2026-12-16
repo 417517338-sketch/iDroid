@@ -460,6 +460,13 @@ func makeDisk(root, ikernel string) error {
 		os.Remove(image)
 		// The kernel's fatal line first: the app shows the first line of the error,
 		// and that is where the reason is.
+		// The rest of the kernel's words (the registers, the instructions, the memory the
+		// pointers name) go to stderr as well: they are the reason behind the reason, and
+		// the log is the only place they can live. Without them the crash is a bare
+		// address to puzzle over.
+		if len(out) > 0 {
+			fmt.Fprintf(os.Stderr, "--- the kernel's words (%d bytes) ---\n%s\n", len(out), out)
+		}
 		return fmt.Errorf("%s: newfs_apfs did not format disk0s1 (%v)", fatalFirst(out), err)
 	}
 	return nil
