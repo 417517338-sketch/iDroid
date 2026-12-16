@@ -41,10 +41,12 @@ check("libfwprep.so 保留内核的完整输出（fwprep 侧）", b"the kernel's
 ik = z.read("lib/arm64-v8a/libikernel.so")
 check("libikernel.so 崩溃时导出镜像段", b"dyld-%s.bin" in ik)
 check("libikernel.so 崩溃时导出缓存头", b"cache-header.bin" in ik)
+check("libikernel.so 崩溃时导出镜像数组", b"cache-images.bin" in ik)
 check("libikernel.so 崩溃时打印全局槽", b"global @%#llx" in ik)
 
 check("app 按前缀收集镜像段", b"dyld-" in dex)
 check("app 收集缓存头", b"cache-header.bin" in dex)
+check("app 收集镜像数组", b"cache-images.bin" in dex)
 
 libs = sorted(n for n in names if n.startswith("lib/"))
 print(f"{'原生库':56s} {len(libs)} 个: " + ", ".join(n.split("/")[-1] for n in libs))
