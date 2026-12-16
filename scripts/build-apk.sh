@@ -9,9 +9,11 @@ set -e
 cd "$(dirname "$0")/.."
 SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
 BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
-JAR="$SDK/platforms/android-37.0/android.jar"
-[ -f "$JAR" ] || JAR="$SDK/platforms/android-37/android.jar"
-[ -f "$JAR" ] || { echo "Install Android SDK Platform 37" >&2; exit 1; }
+JAR=""
+for d in "$SDK"/platforms/android-37*/; do
+  [ -f "$d/android.jar" ] && JAR="$d/android.jar"
+done
+[ -n "$JAR" ] || { echo "Install Android SDK Platform 37" >&2; exit 1; }
 O=build/apk
 # The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
 # it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code

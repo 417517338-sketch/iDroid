@@ -1094,6 +1094,110 @@ bool probe_hit(ucontext_t* uc) {
   return false;
 }
 
+// The guest's own words at the fault: the instructions it was executing, and what the
+// pointers it held point at. A crash in the guest is usually a word that was never filled
+// in, so the memory those pointers name is as telling as the registers themselves.
+static void log_guest_context(uint64_t pc, const uint64_t* regs) {
+  uint32_t insns[8];
+  if (pc && read_guest(pc, insns, sizeof insns))
+    logf("  insns @%#llx: %08x %08x %08x %08x %08x %08x %08x %08x", (unsigned long long)pc,
+         insns[0], insns[1], insns[2], insns[3], insns[4], insns[5], insns[6], insns[7]);
+  // The global the fault was about: the instruction that loaded the pointer says where the
+  // global itself is (a load from a base register with an immediate offset), and the words
+  // around it are the other globals of that image.
+  uint32_t before[8];
+  if (pc >= 32 && read_guest(pc - 32, before, sizeof before)) {
+    for (uint32_t insn : before) {
+      if ((insn & 0xffc00000) != 0xf9400000) continue;  // LDR (64-bit, unsigned offset)
+      uint32_t rt = insn & 0x1f, rn = (insn >> 5) & 0x1f, imm = (insn >> 10) & 0xfff;
+      if (rt != 10 || rn != 8) continue;
+      uint64_t slot = regs[8] + static_cast<uint64_t>(imm) * 8;
+      uint64_t w[8];
+      if (!read_guest(slot, w, sizeof w)) continue;
+      logf("  global @%#llx: %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx",
+           (unsigned long long)slot, (unsigned long long)w[0], (unsigned long long)w[1],
+           (unsigned long long)w[2], (unsigned long long)w[3], (unsigned long long)w[4],
+           (unsigned long long)w[5], (unsigned long long)w[6], (unsigned long long)w[7]);
+    }
+  }
+  static const int kPointers[] = {8, 9, 10, 11, 26};
+  for (int r : kPointers) {
+    uint64_t addr = regs[r];
+    uint64_t w[16];
+    if (!addr || !read_guest(addr, w, sizeof w)) continue;
+    logf("  [x%-2d %#llx]: %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx", r,
+         (unsigned long long)addr, (unsigned long long)w[0], (unsigned long long)w[1],
+         (unsigned long long)w[2], (unsigned long long)w[3], (unsigned long long)w[4],
+         (unsigned long long)w[5], (unsigned long long)w[6], (unsigned long long)w[7]);
+    logf("             : %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx",
+         (unsigned long long)w[8], (unsigned long long)w[9], (unsigned long long)w[10],
+         (unsigned long long)w[11], (unsigned long long)w[12], (unsigned long long)w[13],
+         (unsigned long long)w[14], (unsigned long long)w[15]);
+  }
+}
+
+// The image the fault is in, written out: the shared cache's dyld is where the crash is,
+// and its code says which global was never set up. The bytes are better than a guess.
+static void dump_crashing_image(uint64_t pc) {
+  const uint64_t mh_addr = loader::g_cache.dyld_mh;
+  if (!mh_addr) return;
+  uint32_t mh[8];
+  if (!read_guest(mh_addr, mh, sizeof mh) || mh[0] != 0xfeedfacf) return;
+  static uint8_t cmds[1u << 16];
+  const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
+  if (!read_guest(mh_addr + sizeof mh, cmds, size)) return;
+  for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
+    uint32_t cmd, len;
+    memcpy(&cmd, cmds + at, 4);
+    memcpy(&len, cmds + at + 4, 4);
+    if (len < 8 || len > size - at) break;
+    if (cmd == 0x19 && len >= 72) {  // LC_SEGMENT_64
+      char name[17] = {0};
+      uint64_t vmaddr, vmsize, fileoff, filesize;
+      int32_t initprot;
+      memcpy(name, cmds + at + 8, 16);
+      memcpy(&vmaddr, cmds + at + 24, 8);
+      memcpy(&vmsize, cmds + at + 32, 8);
+      memcpy(&fileoff, cmds + at + 40, 8);
+      memcpy(&filesize, cmds + at + 48, 8);
+      memcpy(&initprot, cmds + at + 56, 4);
+      const bool wanted = strncmp(name, "__TEXT", 6) == 0 || strncmp(name, "__DATA", 6) == 0;
+      if (wanted && filesize && filesize < (64u << 20)) {
+        const uint64_t start = vmaddr;
+        const uint64_t end = vmaddr + vmsize;
+        const bool in_it = pc >= start && pc < end;
+        char path[64];
+        snprintf(path, sizeof path, "dyld-%s.bin", name[2] ? name + 2 : "seg");
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
+          logf("  cannot write %s: %s", path, strerror(errno));
+        } else {
+          static uint8_t buf[1u << 20];
+          uint64_t left = filesize;
+          uint64_t at_addr = start;
+          while (left) {
+            size_t want = left < sizeof buf ? static_cast<size_t>(left) : sizeof buf;
+            if (!read_guest(at_addr, buf, want)) {
+              logf("  %s: stopped at %#llx", path, (unsigned long long)at_addr);
+              break;
+            }
+            if (write(fd, buf, want) != static_cast<ssize_t>(want)) {
+              logf("  %s: write failed", path);
+              break;
+            }
+            at_addr += want;
+            left -= want;
+          }
+          close(fd);
+          logf("  %s: %s at %#llx, %llu bytes%s", path, name, (unsigned long long)start,
+               (unsigned long long)filesize, in_it ? " (the fault is here)" : "");
+        }
+      }
+    }
+    at += len;
+  }
+}
+
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
@@ -1105,6 +1209,8 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)m.regs[i], i + 1, (unsigned long long)m.regs[i + 1], i + 2,
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
+  log_guest_context(m.pc, reinterpret_cast<const uint64_t*>(m.regs));
+  dump_crashing_image(m.pc);
   log_guest_frames(m.regs[29]);
   log_crash_messages();
 }
