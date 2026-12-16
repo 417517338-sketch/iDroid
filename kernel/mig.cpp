@@ -888,7 +888,15 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_mach_vm_allocate: {
       // address, size, flags
       uint64_t addr = arg<uint64_t>(rq, 0);
-      int kr = vm::map_anon(&addr, arg<uint64_t>(rq, 8), 0, arg<uint32_t>(rq, 16), 3);
+      uint64_t size = arg<uint64_t>(rq, 8);
+      uint32_t flags = arg<uint32_t>(rq, 16);
+      int kr = vm::map_anon(&addr, size, 0, flags, 3);
+      // The guest does not always check what this returns: a request that fails and is
+      // used anyway shows up much later as a fault on a null pointer. So it is written
+      // down here, where the request is.
+      logf("ikernel: mach_vm_allocate: %#llx+%llu flags %#x -> %s at %#llx",
+           (unsigned long long)arg<uint64_t>(rq, 0), (unsigned long long)size, flags,
+           kr ? "failed" : "ok", (unsigned long long)addr);
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &addr, 8);
       return 0;
     }
