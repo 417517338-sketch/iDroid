@@ -52,6 +52,13 @@ uint64_t vm_allocate(uint64_t addr_ptr, uint64_t size, uint64_t flags, uint64_t 
   uint64_t addr = get<uint64_t>(addr_ptr);
   int kr = vm::map_anon(&addr, size, mask, static_cast<uint32_t>(flags), prot);
   if (kr == 0) put<uint64_t>(addr_ptr, addr);
+  // The guest does not always check what this returns: a request that fails and is used
+  // anyway shows up much later as a fault on a null pointer. So it is written down here,
+  // where the request is made. This is the path the guest's malloc takes (the kernelrpc
+  // trap), not the message one.
+  logf("ikernel: vm_allocate: %#llx+%llu flags %#x mask %#llx -> %s at %#llx",
+       (unsigned long long)addr, (unsigned long long)size, (unsigned long long)flags,
+       (unsigned long long)mask, kr ? "failed" : "ok", (unsigned long long)addr);
   return static_cast<uint64_t>(kr);
 }
 
