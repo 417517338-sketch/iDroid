@@ -593,6 +593,10 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       return Sys::ok();
     case 0xf:  // PROC_INFO_CALL_SET_DYLD_IMAGES (XNU bsd/kern/proc_info.c)
       // Record the caller's address as an opaque value, including NULL. No copyin.
+      // dyld calls this once it has filled the image table, so it says whether dyld got
+      // that far.
+      logf("ikernel: set_dyld_images(all_image_info=%#llx size=%u)", (unsigned long long)buf,
+           (unsigned)cap);
       if (pid != self || !proc::update_dyld_info(buf, static_cast<uint32_t>(cap)))
         return Sys::fail(d::EINVAL_);
       return Sys::ok();
