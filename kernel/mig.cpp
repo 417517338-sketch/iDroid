@@ -1190,6 +1190,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint64_t lo = 0, hi = 0, off = 0;
       int prot = 0;
       bool shared = false;
+      // The guest walks its own mappings to find the shared cache (it knows the name it
+      // expects), so what it asks for and what it is told is worth writing down.
+      logf("ikernel: mach_vm_region: asks from %#llx flavor %d count %u",
+           (unsigned long long)want, flavor, cnt);
       if (self_task) {
         memobj::Region region;
         if (!memobj::region(want, &region)) { n = r.simple(1); return 0; }  // KERN_INVALID_ADDRESS: nothing above
@@ -1232,6 +1236,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         }
         if (!hi) { n = r.simple(1); return 0; }  // KERN_INVALID_ADDRESS: nothing above
       }
+      logf("ikernel: mach_vm_region: %#llx-%#llx prot %d%s", (unsigned long long)lo,
+           (unsigned long long)hi, prot, shared ? " shared" : "");
       ReplySpec sp;
       if (recurse) {
         // Linux exposes a flat address space. Return a leaf at depth zero.
