@@ -704,6 +704,8 @@ void patch_shared_cache_fast_svc() {
 void fill_image_table() {
   const uint64_t mh = g_cache.dyld_mh;
   if (!mh || !g_cache.images_count) return;
+  logf("ikernel: the image table: the dyld at %#llx, %u images at offset %#x of the cache",
+       (unsigned long long)mh, g_cache.images_count, g_cache.images_off);
 
   // The dyld's Mach-O, in the guest's memory: the section that holds the table.
   uint32_t head[8];
@@ -736,6 +738,7 @@ void fill_image_table() {
     logf("ikernel: the dyld has no __all_image_info section: the image table stays empty");
     return;
   }
+  logf("ikernel: the image table: the section is at %#llx", (unsigned long long)info_addr);
 
   // The list: the cache's own, copied out so the dyld has a table of its own.
   const uint64_t bytes = static_cast<uint64_t>(g_cache.images_count) * 32;
@@ -747,7 +750,24 @@ void fill_image_table() {
   }
   uint64_t array = vm::allocate(bytes, vm::kAllocHint);
   if (!array) return;
-  memcpy(reinterpret_cast<uint8_t*>(array), reinterpret_cast<uint8_t*>(src), bytes);
+  // The allocator does not know what the cache has mapped, and the cache's pages are
+  // read-only: writing into one of them would kill the kernel. When that happens the
+  // cache's own list is used instead (the dyld reads it).
+  bool in_cache = false;
+  for (int m = 0; m < g_n_cache_maps; ++m) {
+    const CacheMap& cm = g_cache_maps[m];
+    if (array >= cm.addr && array < cm.addr + cm.size) { in_cache = true; break; }
+  }
+  if (in_cache) {
+    array = src;
+    logf("ikernel: the image table: the list stays in the cache at %#llx",
+         (unsigned long long)array);
+  } else {
+    logf("ikernel: the image table: the list is copied from %#llx to %#llx (%llu bytes)",
+         (unsigned long long)src, (unsigned long long)array, (unsigned long long)bytes);
+    memcpy(reinterpret_cast<uint8_t*>(array), reinterpret_cast<uint8_t*>(src), bytes);
+    logf("ikernel: the image table: the list is copied");
+  }
 
   // The table: how many images, the list, and the kernel's own notifier (a list head:
   // the dyld walks it through the field at +0x20, so it ends there).
