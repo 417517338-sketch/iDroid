@@ -1037,6 +1037,31 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
 
 uint64_t cache_dyld_entry() { return g_cache_ready ? g_cache.dyld_entry : 0; }
 
+// The places in the cache's dyld that decide whether the cache is found and whether its
+// images are registered. Where dyld stops is what a crash in it is about, so these places
+// are watched: each one, when it is reached, says so. The offsets are inside dyld and
+// come from its disassembly (dyld+0x1a98 checks the cache's magic and registers the
+// subcaches, dyld+0x5645c walks the cache's image list, dyld+0x46b10 is where the crash
+// is); the entry is the address the cache's header gives.
+void watch_dyld_path() {
+  static bool watched = false;
+  if (watched || !g_cache.dyld_mh) return;
+  watched = true;
+  struct Point { uint64_t addr; const char* what; };
+  const Point points[] = {
+      {g_cache.dyld_entry, "the entry dyld starts at"},
+      {g_cache.dyld_mh + 0x1a98, "the cache's header is read and its subcaches registered"},
+      {g_cache.dyld_mh + 0x5645c, "the cache's image list is walked"},
+      {g_cache.dyld_mh + 0x46b10, "the function the crash is in"},
+  };
+  for (const Point& p : points) {
+    if (!p.addr) continue;
+    probe_add(p.addr, 1);
+    logf("ikernel: dyld's path: %s at %#llx", p.what, (unsigned long long)p.addr);
+  }
+  probes_arm();
+}
+
 // The dyld in the cache keeps the segment it builds its allocator in at a fixed address
 // (the one the standalone dyld uses) and asks the host to make it writable before it does.
 // Nothing of ours is there, so the request fails and the allocator stays empty: every

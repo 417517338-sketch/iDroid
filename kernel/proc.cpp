@@ -424,6 +424,9 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
+  // dyld is about to run: the places in it that find the cache and register its images are
+  // watched, so a crash in dyld says how far it came.
+  loader::watch_dyld_path();
   commpage::install();
   loader::Image exe;
   if (int e = loader::map_executable(path_buf, &exe)) {
