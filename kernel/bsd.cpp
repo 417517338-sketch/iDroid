@@ -2146,6 +2146,23 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (a[0] == ~0ull) return Sys::ok();
       if (!vm::range_in_guest(a[0], 8)) return Sys::fail(d::EFAULT_);
       memcpy(gp<uint8_t>(a[0]), &loader::g_cache.base, 8);
+      // What the dyld will read from the cache after this: the magic it checks, and the
+      // dynamic region it reads the cache file's id from (sharedRegionStart +
+      // dynamicDataOffset + slide). Both are written down here, so the log says whether
+      // the two agree with what the kernel mapped.
+      if (loader::g_cache.base && vm::range_in_guest(loader::g_cache.base, 0x200)) {
+        uint8_t head[0x200];
+        memcpy(head, reinterpret_cast<uint8_t*>(loader::g_cache.base), sizeof head);
+        uint64_t sharedStart = 0, dynOff = 0;
+        memcpy(&sharedStart, head + 0xE0, 8);
+        memcpy(&dynOff, head + 0x1F0, 8);
+        logf("ikernel:   the cache's magic: %.*s", 16, head);
+        logf("ikernel:   sharedRegionStart %#llx dynamicDataOffset %#llx",
+             (unsigned long long)sharedStart, (unsigned long long)dynOff);
+        logf("ikernel:   the dynamic region is mapped at %#llx, the dyld reads it at %#llx",
+             (unsigned long long)(loader::g_cache.base + loader::g_cache.dynamic_offset),
+             (unsigned long long)(sharedStart + dynOff));
+      }
       return Sys::ok();
     case B_csops: case B_csops_audittoken: return csops(c, a);
     case B_ptrace:
