@@ -51,7 +51,8 @@ final class LogShare {
             File[] files = home.listFiles();
             if (files != null) for (File f : files) {
                 String n = f.getName();
-                if ((n.startsWith("dyld-") && n.endsWith(".bin")) || n.equals("cache-header.bin"))
+                if ((n.startsWith("dyld-") && n.endsWith(".bin")) || n.equals("cache-header.bin")
+                        || n.equals("cache-images.bin"))
                     tail(out, n, f, 64L << 20);
             }
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
