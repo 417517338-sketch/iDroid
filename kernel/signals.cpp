@@ -1237,6 +1237,22 @@ static void dump_cache_header() {
     logf("  cannot read the image list at %#llx", (unsigned long long)(base + imagesOffset));
     return;
   }
+  // What the kernel told dyld about the shared region: the dynamic region it wrote next to
+  // the cache (the cryptex's path is in it, and the dyld looks for the cache there).
+  if (loader::g_cache.dynamic_offset && loader::g_cache.dynamic_size) {
+    uint8_t dyn[0x100];
+    if (read_guest(base + loader::g_cache.dynamic_offset, dyn, sizeof dyn)) {
+      fd = open("cache-dynamic.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd >= 0) {
+        if (write(fd, dyn, sizeof dyn) != static_cast<ssize_t>(sizeof dyn))
+          logf("  cache-dynamic.bin: write failed");
+        close(fd);
+        logf("  cache-dynamic.bin: the dynamic region at %#llx, %u bytes",
+             (unsigned long long)(base + loader::g_cache.dynamic_offset), (unsigned)sizeof dyn);
+      }
+    }
+  }
+
   fd = open("cache-images.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (fd < 0) {
     logf("  cannot write cache-images.bin: %s", strerror(errno));
