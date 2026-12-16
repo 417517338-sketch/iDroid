@@ -740,7 +740,11 @@ void fill_image_table() {
   }
   logf("ikernel: the image table: the section is at %#llx", (unsigned long long)info_addr);
 
-  // The list: the cache's own, copied out so the dyld has a table of its own.
+  // The list: the cache's own, where it already is. Nothing is copied and no page is
+  // allocated for it: the pages the allocator hands out are not mapped until the guest
+  // touches them, and a kernel that writes into one of them has to map it by hand --
+  // which leaves the vm's books and the map disagreeing, and the guest's next fault on
+  // that page then faults the kernel. The dyld reads the list; it does not write it.
   const uint64_t bytes = static_cast<uint64_t>(g_cache.images_count) * 32;
   const uint64_t src = g_cache.base + g_cache.images_off;
   if (!vm::range_in_guest(src, bytes)) {
@@ -748,52 +752,30 @@ void fill_image_table() {
          (unsigned long long)bytes);
     return;
   }
-  uint64_t array = vm::allocate(bytes, vm::kAllocHint);
-  if (!array) return;
+  const uint64_t array = src;
   // The allocator does not know what the cache has mapped, and the cache's pages are
   // read-only: writing into one of them would kill the kernel. When that happens the
   // cache's own list is used instead (the dyld reads it).
   bool in_cache = false;
-  for (int m = 0; m < g_n_cache_maps; ++m) {
-    const CacheMap& cm = g_cache_maps[m];
-    if (array >= cm.addr && array < cm.addr + cm.size) { in_cache = true; break; }
-  }
-  if (in_cache) {
-    array = src;
-    logf("ikernel: the image table: the list stays in the cache at %#llx",
-         (unsigned long long)array);
-  } else {
-    // vm::allocate books the pages; it does not map them. A write into them from the
-    // kernel faults, where the guest's own writes fault them in through the handler.
-    // So they are mapped here, as the guest's pages are.
-    // The pages are written the kernel's way: vm::write_code makes them writable and
-    // leaves them mapped. Mapping them by hand would leave the vm's books and the map
-    // disagreeing, and the guest's next fault on that page would fault the kernel --
-    // which is what happened when the copy was done by hand.
-    if (!vm::write_code(array, reinterpret_cast<const void*>(src), bytes)) {
-      logf("ikernel: the image table: the list cannot be written at %#llx",
-           (unsigned long long)array);
-      array = src;  // the cache's own list, read-only for the dyld
-      logf("ikernel: the image table: the list stays in the cache at %#llx",
-           (unsigned long long)array);
-    } else {
-      logf("ikernel: the image table: the list is copied from %#llx to %#llx (%llu bytes)",
-           (unsigned long long)src, (unsigned long long)array, (unsigned long long)bytes);
-      memcpy(reinterpret_cast<uint8_t*>(array), reinterpret_cast<uint8_t*>(src), bytes);
-      logf("ikernel: the image table: the list is copied");
-    }
-  }
+  // The list is the cache's own, where it already is. Nothing is copied and no page is
+  // allocated for it: the pages the allocator hands out are not mapped until the guest
+  // touches them, and a kernel that writes into one of them has to map it by hand --
+  // which leaves the vm's books and the map disagreeing, and the guest's next fault on
+  // that page then faults the kernel. The dyld reads the list; it does not write it.
+  logf("ikernel: the image table: the list is the cache's own at %#llx",
+       (unsigned long long)array);
 
-  // The table: how many images, the list, and the kernel's own notifier (a list head:
-  // the dyld walks it through the field at +0x20, so it ends there).
+  // The table: how many images, the list, and the kernel's own notifier (the head of the
+  // list of clients the dyld notifies, which it writes into the field at +0x48 and reads
+  // back). The notifier goes in the table's own segment, where there is room after it
+  // (the segment is 0x2f20 bytes and the table is 0x170), so that nothing has to be
+  // allocated for it either.
   uint32_t count = g_cache.images_count;
   memcpy(reinterpret_cast<uint8_t*>(info_addr + 0x04), &count, 4);
   memcpy(reinterpret_cast<uint8_t*>(info_addr + 0x08), &array, 8);
-  uint64_t notifier = vm::allocate(64, vm::kAllocHint);
-  if (notifier) {
-    memset(reinterpret_cast<uint8_t*>(notifier), 0, 64);
-    memcpy(reinterpret_cast<uint8_t*>(info_addr + 0x48), &notifier, 8);
-  }
+  const uint64_t notifier = info_addr + 0x200;
+  memset(reinterpret_cast<uint8_t*>(notifier), 0, 64);
+  memcpy(reinterpret_cast<uint8_t*>(info_addr + 0x48), &notifier, 8);
   g_all_image_info = info_addr;
   logf("ikernel: the image table: %u images at %#llx, the table at %#llx, the notifier at %#llx",
        count, (unsigned long long)array, (unsigned long long)info_addr,
