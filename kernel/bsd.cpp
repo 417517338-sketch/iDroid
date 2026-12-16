@@ -2105,16 +2105,27 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
 
     case B_shared_region_map_and_slide_2_np: {
       // dyld asks the kernel to map the shared region (the cache) into the process. The
-      // loader has already mapped it, so this records what dyld asked for and what there
-      // is; it does not answer, because the shape of the request is not known yet and a
-      // guess would be worse than one more round of evidence.
-      ILOG(kLoad, "shared_region_map_and_slide_2_np: a0=%#llx a1=%#llx a2=%#llx a3=%#llx "
-                  "a4=%#llx a5=%#llx | cache base=%#llx size=%#llx dynamic=%#llx+%#llx",
+      // shapes are XNU's (osfmk/mach/shared_region.h): shared_file_np {int sf_fd;
+      // uint32_t sf_mappings_count; uint32_t sf_slide;} and shared_file_mapping_slide_np
+      // {address, size, file_offset, slide_size, slide_start, max_prot, init_prot}.
+      // Which of the arguments carries which shape is not known, so the request is written
+      // down as it is: the registers, and the memory each argument points at. Reading the
+      // shapes off the log is better than guessing them and being wrong.
+      logf("ikernel: shared_region_map_and_slide_2_np: a0=%#llx a1=%#llx a2=%#llx a3=%#llx "
+           "a4=%#llx a5=%#llx | our cache base=%#llx size=%#llx",
            (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
            (unsigned long long)a[3], (unsigned long long)a[4], (unsigned long long)a[5],
-           (unsigned long long)loader::g_cache.base, (unsigned long long)loader::g_cache.size,
-           (unsigned long long)loader::g_cache.dynamic_offset,
-           (unsigned long long)loader::g_cache.dynamic_size);
+           (unsigned long long)loader::g_cache.base, (unsigned long long)loader::g_cache.size);
+      for (int i = 0; i < 6; ++i) {
+        uint64_t p = a[i];
+        if (!vm::range_in_guest(p, 64)) continue;
+        uint64_t w[8];
+        memcpy(w, gp<uint8_t>(p), sizeof w);
+        logf("ikernel:   arg%d @%#llx: %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx",
+             i, (unsigned long long)p, (unsigned long long)w[0], (unsigned long long)w[1],
+             (unsigned long long)w[2], (unsigned long long)w[3], (unsigned long long)w[4],
+             (unsigned long long)w[5], (unsigned long long)w[6], (unsigned long long)w[7]);
+      }
       return Sys::fail(d::ENOSYS_);
     }
     case B_shared_region_check_np:
