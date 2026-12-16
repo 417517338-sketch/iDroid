@@ -1201,10 +1201,14 @@ static void dump_crashing_image(uint64_t pc) {
 // The shared cache's header, written out: the map of the cache dyld is running from.
 // dyld reads the image list from it, and the list is empty in a crash like this one,
 // so the header is the thing to look at.
+//
+// The image array's place in the header is not assumed: dyld itself reads the count at
+// offset 0x1c4 and the offset of the array at 0x1c0 (dyld+0x55474, `ldr w9,[x0,#0x1c4]`
+// and `ldr w9,[x20,#0x1c0]`), and the array follows the header at that offset.
 static void dump_cache_header() {
   const uint64_t base = loader::g_cache.base;
   if (!base) return;
-  uint8_t head[0x200];
+  uint8_t head[0x1000];
   if (!read_guest(base, head, sizeof head)) {
     logf("  cannot read the cache's header at %#llx", (unsigned long long)base);
     return;
@@ -1212,13 +1216,37 @@ static void dump_cache_header() {
   int fd = open("cache-header.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (fd < 0) {
     logf("  cannot write cache-header.bin: %s", strerror(errno));
+  } else {
+    if (write(fd, head, sizeof head) != static_cast<ssize_t>(sizeof head))
+      logf("  cache-header.bin: write failed");
+    close(fd);
+    logf("  cache-header.bin: the cache's header at %#llx, %u bytes", (unsigned long long)base,
+         (unsigned)sizeof head);
+  }
+
+  // The image list dyld is supposed to walk: the header says where it is and how long.
+  uint32_t imagesOffset = 0, imagesCount = 0;
+  memcpy(&imagesOffset, head + 0x1c0, sizeof imagesOffset);
+  memcpy(&imagesCount, head + 0x1c4, sizeof imagesCount);
+  if (!imagesOffset || !imagesCount || imagesCount > 100000) {
+    logf("  the header says no image list (offset %#x, count %u)", imagesOffset, imagesCount);
     return;
   }
-  if (write(fd, head, sizeof head) != static_cast<ssize_t>(sizeof head))
-    logf("  cache-header.bin: write failed");
+  uint8_t images[0x1000];
+  if (!read_guest(base + imagesOffset, images, sizeof images)) {
+    logf("  cannot read the image list at %#llx", (unsigned long long)(base + imagesOffset));
+    return;
+  }
+  fd = open("cache-images.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    logf("  cannot write cache-images.bin: %s", strerror(errno));
+    return;
+  }
+  if (write(fd, images, sizeof images) != static_cast<ssize_t>(sizeof images))
+    logf("  cache-images.bin: write failed");
   close(fd);
-  logf("  cache-header.bin: the cache's header at %#llx, %u bytes", (unsigned long long)base,
-       (unsigned)sizeof head);
+  logf("  cache-images.bin: %u images at %#llx, first %u bytes", imagesCount,
+       (unsigned long long)(base + imagesOffset), (unsigned)sizeof images);
 }
 
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
