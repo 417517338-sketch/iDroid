@@ -1277,23 +1277,13 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
   log_guest_context(m.pc, reinterpret_cast<const uint64_t*>(m.regs));
+  // Only what this file can do by itself: a signal handler that calls into another
+  // translation unit may call it on a stack the handler has already disturbed, and then
+  // the report of the crash is lost with the crash. The cache's mappings and the image
+  // table are written out where they are made (dump_cache_maps, fill_image_table), not
+  // from here.
   dump_crashing_image(m.pc);
   dump_cache_header();
-  loader::dump_cache_maps();
-  // The image table, as the guest has it now: the count, the list and the notifier.
-  if (loader::all_image_info_addr()) {
-    uint8_t info[0x180];
-    if (read_guest(loader::all_image_info_addr(), info, sizeof info)) {
-      int fd = open("all-image-info.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-      if (fd >= 0) {
-        if (write(fd, info, sizeof info) != static_cast<ssize_t>(sizeof info))
-          logf("  all-image-info.bin: write failed");
-        close(fd);
-        logf("  all-image-info.bin: the image table at %#llx, %u bytes",
-             (unsigned long long)loader::all_image_info_addr(), (unsigned)sizeof info);
-      }
-    }
-  }
   log_guest_frames(m.regs[29]);
   log_crash_messages();
 }
