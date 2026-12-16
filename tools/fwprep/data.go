@@ -458,7 +458,9 @@ func makeDisk(root, ikernel string) error {
 	}
 	if string(magic) != "NXSB" {
 		os.Remove(image)
-		return fmt.Errorf("newfs_apfs did not format disk0s1 (%v): %s", err, lastLines(out, 10))
+		// The kernel's fatal line first: the app shows the first line of the error,
+		// and that is where the reason is.
+		return fmt.Errorf("%s: newfs_apfs did not format disk0s1 (%v)", fatalFirst(out), err)
 	}
 	return nil
 }
@@ -569,4 +571,29 @@ func dataCmd(args []string) error {
 	}
 	clearSetAside(*root)
 	return nil
+}
+
+// fatalFirst returns what the kernel said, its fatal line first: the app shows one line
+// of the error, and that is the line that says what went wrong. The rest follows.
+func fatalFirst(out []byte) string {
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	fatal := ""
+	rest := make([]string, 0, len(lines))
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		// The kernel's own words: the fatal line, or the crash report's first line
+		// (which names the program that trapped).
+		if (strings.HasPrefix(l, "ikernel: fatal:") || strings.HasPrefix(l, "ikernel: guest ")) && fatal == "" {
+			fatal = l
+			continue
+		}
+		rest = append(rest, l)
+	}
+	if fatal == "" {
+		return lastLines(out, 10)
+	}
+	return fatal + " (" + strings.Join(rest, " ") + ")"
 }

@@ -398,6 +398,24 @@ const (
 	insnRet        = 0xD65F03C0
 	insnRetaa      = 0xD65F0BFF
 	insnRetab      = 0xD65F0FFF
+	pacAutMMask    = 0xFFFFE000
+	pacAutMLow     = 0xDAC18000 // PACMGA, AUTMGA, PACM, AUTM (FEAT_PAuth3)
+	pacAutMHigh    = 0xDAC20000
+	newSubMask     = 0xFFE00000
+	newSub64       = 0xDA000000
+	newSub32       = 0x5A000000
+	newMaddMask    = 0xFFE00000
+	newMadd64      = 0x9B600000
+	newMadd32      = 0x1B600000
+	newCmpMask     = 0xFFE00000
+	newCmp64       = 0x9AC00000
+	newCmp32       = 0x1AC00000
+	newAddMask     = 0xFFE00000
+	newAdd64       = 0x9A000000
+	newAdd32       = 0x1A000000
+	newRetMask     = 0xFFF00000
+	newRetA        = 0x55200000 // the arm64e-v8.7 return, two groups of encodings
+	newRetB        = 0xF3A00000
 	insnBr         = 0xD61F0000 // BLR: | 1<<21
 	authBranchMask = 0xFFDFF800
 	authBranchReg  = 0xD71F0800 // BRAA/BRAB/BLRAA/BLRAB Xn, Xm
@@ -486,6 +504,45 @@ func softPacga(w uint32) uint32 {
 // plainPauth is w's plain form, or 0 where w is none of the rewritten ones.
 func plainPauth(w uint32) uint32 {
 	switch {
+	case w&newRetMask == newRetA, w&newRetMask == newRetB:
+		return insnRet // the arm64e-v8.7 return: a branch to x30
+	case w&pacAutMMask >= pacAutMLow && w&pacAutMMask < pacAutMHigh:
+		return insnNop // PACMGA, AUTMGA, PACM, AUTM: the guest's keys are off
+	case w&newSubMask == newSub64 || w&newSubMask == newSub32:
+		// The subtract with a shift, in the encoding of the slice: the opcode is the shift plus eight.
+		op := (w >> 10) & 0x3F
+		if op >= 8 && op <= 15 {
+			shift := (op - 8) << 10
+			if w&newSubMask == newSub64 {
+				return 0xCB000000 | (w & 0x001F0000) | shift | (w & 0x3E0) | (w & 31)
+			}
+			return 0x4B000000 | (w & 0x001F0000) | shift | (w & 0x3E0) | (w & 31)
+		}
+	case w&newMaddMask == newMadd64 || w&newMaddMask == newMadd32:
+		// The multiply and add, in the encoding of the slice: the addend's register is
+		// in bits 14:10 and bit 15 says whether the product is subtracted from it. The
+		// compiler's own assembler says so: maddpt x0,x1,x2,x3 is 0x9B620C20 and
+		// msubpt x0,x1,x2,x3 is 0x9B628C20, while the plain madd and msub are
+		// 0x9B020C20 and 0x9B220C20.
+		addend := (w >> 10) & 0x1F
+		base := uint32(0x1B000000)
+		if w&newMaddMask == newMadd64 {
+			base = 0x9B000000
+		}
+		if w&0x8000 != 0 {
+			base += 0x200000
+		}
+		return base | (addend << 10) | (w & 0x001F0000) | (w & 0x3E0) | (w & 31)
+	case w&newAddMask == newAdd64 || w&newAddMask == newAdd32:
+		// The add with a shift, in the encoding of the slice: the opcode is the shift plus eight.
+		op := (w >> 10) & 0x3F
+		if op >= 8 && op <= 15 {
+			shift := (op - 8) << 10
+			if w&newAddMask == newAdd64 {
+				return 0x8B000000 | (w & 0x001F0000) | shift | (w & 0x3E0) | (w & 31)
+			}
+			return 0x0B000000 | (w & 0x001F0000) | shift | (w & 0x3E0) | (w & 31)
+		}
 	case w == insnRetaa || w == insnRetab:
 		return insnRet
 	case w&authBranchMask == authBranchReg,
@@ -679,11 +736,19 @@ func selectCodePatches(dir string) {
 	replaced.Lock()
 	replaced.uuid, replaced.words = "", map[uint64]uint32{}
 	replaced.Unlock()
-	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+	main := cacheMain(dir)
+	if main == "" {
+		return
+	}
+	f, err := os.Open(filepath.Join(dir, main))
 	if err != nil {
 		return
 	}
 	defer f.Close()
+	magic := make([]byte, 16)
+	if _, err := f.ReadAt(magic, 0); err != nil {
+		return
+	}
 	uuid := make([]byte, 16)
 	if _, err := f.ReadAt(uuid, 0x58); err != nil {
 		return
@@ -706,6 +771,14 @@ func selectCodePatches(dir string) {
 			replaced.words = map[uint64]uint32{}
 			replaced.Unlock()
 		}
+		return
+	}
+	// The patches above were made for the older cache format (dyld_v1arm64e). The newer
+	// one (dyld_v1arm64ex1, the A20 Pro's system) lays its images out differently, so
+	// the addresses do not match: they are not applied there.
+	if bytes.HasPrefix(magic, []byte("dyld_v1arm64ex")) {
+		activePatches = nil
+		return
 	}
 }
 
@@ -834,7 +907,11 @@ const cpuAppsFile = "idroid-cpu-apps"
 // Also runs on an existing install from fwprep job. Only read the
 // subcaches the overlay uses, and never rebase or modify them.
 func saveCPUOverlay(dir string) error {
-	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	mainName := cacheMain(dir)
+	if mainName == "" {
+		return nil
+	}
+	main := filepath.Join(dir, mainName)
 	f, err := os.Open(main)
 	if os.IsNotExist(err) {
 		return nil
@@ -1027,15 +1104,42 @@ func hostHWCap(bit uint64) bool {
 
 // An install can leave these out before unpacking. The standalone cache command
 // also accepts a directory that already contains them.
+// The .symbols file stays: the dyld that runs in the cache reads the local symbols from
+// it, and the cryptex puts it back on every install.
 func discardCacheFile(name string) bool {
 	if !strings.HasPrefix(name, "dyld_shared_cache_arm64e") {
 		return false
 	}
 	switch filepath.Ext(name) {
-	case ".atlas", ".symbols", ".map":
+	case ".atlas", ".map":
 		return true
 	}
 	return false
+}
+
+// The symbols file holds no code: it is left alone, so a 1.2 GB file is not walked.
+func patchlessCacheFile(name string) bool {
+	return filepath.Ext(name) == ".symbols"
+}
+
+// cacheMain is the cache's main file: dyld_shared_cache_arm64e, or the A20 Pro's
+// dyld_shared_cache_arm64e_x1, whose name the newer cache format uses.
+func cacheMain(dir string) string {
+	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
+	if err != nil {
+		return ""
+	}
+	for _, p := range all {
+		base := filepath.Base(p)
+		if strings.HasSuffix(base, ".symbols") || strings.HasSuffix(base, ".atlas") {
+			continue
+		}
+		if strings.Contains(base, ".") && !strings.Contains(base, "_x1") {
+			continue // a subcache: dyld_shared_cache_arm64e.01
+		}
+		return base
+	}
+	return ""
 }
 
 // prepareCache prepares the cache files in dir in place and deletes what the device has no
@@ -1068,7 +1172,10 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 		go func() {
 			defer wg.Done()
 			for p := range next {
-				err := prepareCacheFile(p, o, true)
+				var err error
+				if !patchlessCacheFile(filepath.Base(p)) {
+					err = prepareCacheFile(p, o, true)
+				}
 				mu.Lock()
 				if err != nil && failure == nil {
 					failure = fmt.Errorf("%s: %w", filepath.Base(p), err)

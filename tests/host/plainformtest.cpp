@@ -53,6 +53,29 @@ constexpr Case kPauth[] = {
     {"ret", 0xd65f03c0u, 0u},
 };
 
+constexpr Case kArm64eV87[] = {
+    {"the new return (0x5520)", 0x5520053fu, 0xd65f03c0u},
+    {"the new return (0x5523)", 0x55230c3fu, 0xd65f03c0u},
+    {"the new return (0xf3a0)", 0xf3a0045fu, 0xd65f03c0u},
+    {"the new return (0xf3a2)", 0xf3a2f2ffu, 0xd65f03c0u},
+    {"the add with a shift (new encoding)", 0x9a082149u, 0x8b080149u},
+    {"the add with a shift (new encoding, 32 bits)", 0x1a082149u, 0x0b080149u},
+    {"the subtract with a shift (new encoding)", 0xda042063u, 0xcb040063u},
+    {"the subtract with a shift (new encoding, 32 bits)", 0x5a042063u, 0x4b040063u},
+    {"the multiply and add (new encoding)", 0x9b782140u, 0x9b182140u},
+    {"the multiply and add (new encoding, 32 bits)", 0x1b6c75deu, 0x1b0c75deu},
+    {"the multiply and add (new encoding, from the cache)", 0x9b6f64f4u, 0x9b0f64f4u},
+    {"the multiply and subtract (new encoding)", 0x9b628c20u, 0x9b220c20u},
+    {"the multiply and subtract (new encoding, 32 bits)", 0x1b628c20u, 0x1b220c20u},
+    {"the compare and select (new encoding): no plain form", 0x9ac86548u, 0u},
+    {"the compare and select (new encoding, 32 bits): no plain form", 0x1ac86929u, 0u},
+    {"the select with an immediate: no plain form", 0x11cc2908u, 0u},
+    {"the select with an immediate, wide: no plain form", 0x91cc2889u, 0u},
+    {"autmga x30, x31", 0xdac1a7feu, 0xd503201fu},
+    {"pacmga x2, x3, x4", 0xdac18400u, 0xd503201fu},
+    {"ret: left", 0xd65f03c0u, 0u},
+};
+
 constexpr Case kRcpc[] = {
     {"ldapr x0, [x1] -> ldar", 0xf8bfc020u, 0xc8dffc20u},
     {"ldapr w2, [x3] -> ldar", 0xb8bfc062u, 0x88dffc62u},
@@ -188,6 +211,8 @@ void test_ranges() {
 int main() {
   test_cases("without PAuth", kPauth, {.address_pac = true, .rcpc = false, .cntpct = false});
   test_cases("without RCpc", kRcpc, {.address_pac = false, .rcpc = true, .cntpct = false});
+  test_cases("arm64e-v8.7", kArm64eV87,
+             {.address_pac = false, .rcpc = false, .cntpct = false, .arm64e_v87 = true});
   test_cases("trapped CNTPCT_EL0", kCntpct, {.address_pac = false, .rcpc = false, .cntpct = true});
   test_sections();
   test_corecrypto_kept();

@@ -135,10 +135,10 @@ func TestExtractWorkers(t *testing.T) {
 			},
 		},
 		files: map[uint64]*apfs.File{
-			2: {Mode: 0o464, ReaderAt: strings.NewReader(data), Size: int64(len(data))},
-			3: {Mode: os.ModeDir | os.ModeSticky | 0o777},
-			5: {Mode: os.ModeDir | 0o555},
-			6: {Mode: 0o555},
+			2: {Info: apfs.Info{Mode: 0o464}, ReaderAt: strings.NewReader(data), Size: int64(len(data))},
+			3: {Info: apfs.Info{Mode: os.ModeDir | os.ModeSticky | 0o777}},
+			5: {Info: apfs.Info{Mode: os.ModeDir | 0o555}},
+			6: {Info: apfs.Info{Mode: 0o555}},
 		},
 	}
 	path := func(name string) string { return filepath.Join(root, name) }

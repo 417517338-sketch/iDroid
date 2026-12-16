@@ -24,6 +24,21 @@ enum Device {
             new long[] {51588L, 2415919104L, 8388608000L},
             new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1170f / 2532f, 1170),
+    /**
+     * iPhone Duo, the foldable: iOS 27.2.1 (24B91034). Its firmware is laid out as the
+     * phone's, OS cryptex and all; the board is V68 (Ap,TargetType v68) and the chip the
+     * A20 Pro (0x8160). Its BuildManifest names the System volume 141-28898-100.dmg.aea
+     * and the OS cryptex 141-28400-104.dmg.aea; the tree is DeviceTree.v68ap.im4p. The
+     * App cryptex (141-28395-112.dmg) is left out, as the phone's is.
+     */
+    DUO("iPhone19,4", "iPhone Duo", "iPhone", "iOS", "27.2.1", "24B91034", "duo",
+            "https://updates.cdn-apple.com/2026FallFCS/a553d457-a2b6-4b9d-86f9-2f9d67631fd6/"
+                    + "iPhone19,4_27.2.1_24B91034_Restore.ipsw",
+            13445557143L,
+            new String[] {"Firmware/all_flash/DeviceTree.v68ap.im4p", "141-28400-104.dmg.aea", "141-28898-100.dmg.aea"},
+            new long[] {74466L, 2415919104L, 9529458688L},
+            new long[] {16_460_000_000L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
+            60_000_000_000L, 1878f / 2670f, 1878),
     /** Apple Watch Series 9, 41 mm. Its firmware has no OS cryptex: the shared cache is on the System volume. */
     WATCH("Watch7,1", "Apple Watch Series 9", "Apple Watch", "watchOS", "27.2", "24S118", "watch",
             "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/"
@@ -114,7 +129,7 @@ enum Device {
      * of the App Store's kind, and room for iDroid's own daemons, which are built for it.
      */
     boolean ios() {
-        return this == PHONE || this == PAD;
+        return this == PHONE || this == DUO || this == PAD;
     }
 
     /** The device tree's file name (the download keeps the base name). */
@@ -135,7 +150,7 @@ enum Device {
      * from the nearest to it to the furthest.
      */
     static Device[] listed() {
-        return new Device[] {PHONE, PAD, MAC, WATCH};
+        return new Device[] {PHONE, DUO, PAD, MAC, WATCH};
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */

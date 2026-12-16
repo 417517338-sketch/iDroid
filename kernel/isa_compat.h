@@ -10,6 +10,9 @@ namespace idroid::isa_compat {
 
 void init();
 bool emulate(ucontext_t* uc);
+// The instructions the processor lacks and the kernel did in software, the last ones: where the
+// guest's values came from, when a wrong one is the reason for a fault.
+void dump_emulated();
 
 // Code outside the shared cache: an image whose header was mapped at `header` with the `len` bytes
 // of its file after it, executable and private to this process. Its pages lose the instructions

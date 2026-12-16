@@ -170,6 +170,12 @@ final class FirmwareInstall {
             String message = stopped ? null : integrityError(device, lastError);
             status.error = message != null ? message : context.getString(R.string.install_failed, e.getMessage());
             status.phase = stopped ? Phase.IDLE : Phase.FAILED;
+            // The program that trapped: its code is what says which instruction the host
+            // lacks. The staging root goes after this, so the file is kept beside it.
+            keepGuestProgram(staging, status.error);
+            // The logs go into the folder the user picked, where there is one: a failed
+            // install is what the logs are wanted for.
+
             return false;
         } finally {
             Process p = process;
@@ -184,6 +190,28 @@ final class FirmwareInstall {
             // fwprep starts again from an empty staging, so what it unpacked is of no use once it
             // fails: free it, or the guide's storage check counts it against the retry.
             if (status.phase != Phase.DONE) deleteTree(staging);
+        }
+    }
+
+    /**
+     * Keeps the guest program that trapped, beside the root: the logs carry it, and its
+     * code is what says which instruction the host lacks.
+     */
+    private void keepGuestProgram(File staging, String message) {
+        if (message == null) return;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\((/[^ )]+) pid").matcher(message);
+        if (!m.find()) return;
+        File src = new File(staging, m.group(1).replaceFirst("^/", ""));
+        if (!src.isFile()) return;
+        File dst = new File(Kernel.home(context), "guest-" + new File(m.group(1)).getName());
+        try (java.io.InputStream in = new java.io.FileInputStream(src);
+             java.io.OutputStream out = new java.io.FileOutputStream(dst)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            Log.i(TAG, "kept the guest program " + dst.getName());
+        } catch (IOException e) {
+            Log.w(TAG, "cannot keep the guest program", e);
         }
     }
 

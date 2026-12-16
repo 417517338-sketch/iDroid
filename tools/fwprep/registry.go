@@ -265,6 +265,16 @@ var padFills = map[string][]byte{
 	"board-id":                u32(0x04),
 }
 
+// What differs on the Duo (iPhone19,4: the foldable, board V68, the A20 Pro, chip
+// 0x8160 as its BuildManifest says): the chip and the numbers that carry the board's.
+// Its fuse state is the phone's, for the phone's reason: it has SpringBoard, and an
+// activation to be past.
+var duoFills = map[string][]byte{
+	"serial-number":     []byte("F2LXJ0NN0V68\x00"),
+	"mlb-serial-number": []byte("C07V68000000000AB\x00"),
+	"chip-id":           u32(0x8160),
+}
+
 func padAdded() map[string][]kv {
 	chosen := append([]kv{}, phoneAdded["chosen"]...)
 	return map[string][]kv{"chosen": append(chosen, kv{"display-scale", vData(u32(2))})}
@@ -384,6 +394,9 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	}
 	if strings.HasPrefix(cstr(m), "iPad") {
 		deviceFills, deviceAdded = padFills, padAdded()
+	}
+	if cstr(m) == "iPhone19,4" {
+		deviceFills, deviceAdded = duoFills, phoneAdded
 	}
 	tree := dtToNodes(dt, id)
 	// Only services the kernel implements (or that are harmless when present) are published:
