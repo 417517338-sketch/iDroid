@@ -301,9 +301,17 @@ Sys open_microphone(int dflags, bool demand) {
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   const char* gpth = gstr(p);
   if (!gpth) return Sys::fail(d::EFAULT_);
+  // dyld looks for the shared cache by path: what it opens, and what it gets, decides
+  // whether it registers the images of the cache. This is the record of that search,
+  // so it is written whatever the log level is.
+  const bool cache_path = strstr(gpth, "dyld") || strstr(gpth, "/private/preboot");
+  if (cache_path) logf("ikernel: open %s", gpth);
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
-  if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
+  if (int e = at_path(dirfd, p, follow, host_path)) {
+    if (cache_path) logf("ikernel: open %s: failed (%s)", gpth, strerror(e));
+    return Sys::fail(e);
+  }
   int lflags = d::open_flags_to_linux(dflags, host_path);
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
   // final component to a symlink after path::resolve() cannot open or truncate its target.
@@ -2095,8 +2103,23 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       ILOG(kMissing, "%s(%llu, %llu)", bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1]);
       return Sys::ok();
 
+    case B_shared_region_map_and_slide_2_np: {
+      // dyld asks the kernel to map the shared region (the cache) into the process. The
+      // loader has already mapped it, so this records what dyld asked for and what there
+      // is; it does not answer, because the shape of the request is not known yet and a
+      // guess would be worse than one more round of evidence.
+      ILOG(kLoad, "shared_region_map_and_slide_2_np: a0=%#llx a1=%#llx a2=%#llx a3=%#llx "
+                  "a4=%#llx a5=%#llx | cache base=%#llx size=%#llx dynamic=%#llx+%#llx",
+           (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
+           (unsigned long long)a[3], (unsigned long long)a[4], (unsigned long long)a[5],
+           (unsigned long long)loader::g_cache.base, (unsigned long long)loader::g_cache.size,
+           (unsigned long long)loader::g_cache.dynamic_offset,
+           (unsigned long long)loader::g_cache.dynamic_size);
+      return Sys::fail(d::ENOSYS_);
+    }
     case B_shared_region_check_np:
       // -1 (DYLD_VM_END_MWL): dyld is done with map_with_linking_np.
+      logf("ikernel: shared_region_check_np(%#llx)", (unsigned long long)a[0]);
       if (a[0] == ~0ull) return Sys::ok();
       if (!vm::range_in_guest(a[0], 8)) return Sys::fail(d::EFAULT_);
       memcpy(gp<uint8_t>(a[0]), &loader::g_cache.base, 8);
