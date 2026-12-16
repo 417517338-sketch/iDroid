@@ -9,6 +9,8 @@ namespace idroid::loader {
 
 struct SharedCache {
   uint64_t base = 0;   // mapped address of the first subcache header
+  uint32_t images_off = 0;   // the cache's image list: offset in the header (0x1c0)
+  uint32_t images_count = 0; // how many images it has (0x1c4)
   uint64_t size = 0;   // shared region size (end of the last mapping - base)
   uint8_t uuid[16] = {};
   uint64_t dyld_entry = 0;  // dyldInCacheEntry
@@ -51,6 +53,9 @@ int map_dylinker(const char* guest_path, Image* out);
 // filesystem is the same program linked for its own layout, without the cache's prepared
 // allocator, and its own allocator state stays empty.
 uint64_t cache_dyld_entry();
+// The image table the dyld reads, and the kernel's own notifier in it.
+void fill_image_table();
+uint64_t all_image_info_addr();
 // Every mapping of the cache's files, written out: which file a byte of the cache is in.
 void dump_cache_maps();
 // Watches the places in the cache's dyld that find the cache and register its images.
