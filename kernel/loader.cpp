@@ -763,10 +763,23 @@ void fill_image_table() {
     logf("ikernel: the image table: the list stays in the cache at %#llx",
          (unsigned long long)array);
   } else {
-    logf("ikernel: the image table: the list is copied from %#llx to %#llx (%llu bytes)",
-         (unsigned long long)src, (unsigned long long)array, (unsigned long long)bytes);
-    memcpy(reinterpret_cast<uint8_t*>(array), reinterpret_cast<uint8_t*>(src), bytes);
-    logf("ikernel: the image table: the list is copied");
+    // vm::allocate books the pages; it does not map them. A write into them from the
+    // kernel faults, where the guest's own writes fault them in through the handler.
+    // So they are mapped here, as the guest's pages are.
+    void* mapped = mmap(reinterpret_cast<void*>(array), bytes, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (mapped == MAP_FAILED) {
+      logf("ikernel: the image table: the list cannot be mapped at %#llx: %s",
+           (unsigned long long)array, strerror(errno));
+      array = src;  // the cache's own list, read-only for the dyld
+      logf("ikernel: the image table: the list stays in the cache at %#llx",
+           (unsigned long long)array);
+    } else {
+      logf("ikernel: the image table: the list is copied from %#llx to %#llx (%llu bytes)",
+           (unsigned long long)src, (unsigned long long)array, (unsigned long long)bytes);
+      memcpy(reinterpret_cast<uint8_t*>(array), reinterpret_cast<uint8_t*>(src), bytes);
+      logf("ikernel: the image table: the list is copied");
+    }
   }
 
   // The table: how many images, the list, and the kernel's own notifier (a list head:
