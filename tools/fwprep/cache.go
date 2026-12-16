@@ -1315,7 +1315,7 @@ func refreshCachePatches(root string) error {
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
 		"System/Library/Caches/com.apple.dyld"} {
 		d := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+		if cacheMain(d) != "" {
 			dir = d
 			break
 		}
@@ -1362,7 +1362,7 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
 		"System/Library/Caches/com.apple.dyld"} {
 		d := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+		if cacheMain(d) != "" {
 			dir = d
 			break
 		}
@@ -1380,7 +1380,11 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 	}
 	fmt.Printf("this processor's cores do not agree on PACGA (%s): ikernel computes it for the shared cache\n",
 		describeCores(codes))
-	at, err := imageAddresses(filepath.Join(dir, "dyld_shared_cache_arm64e"), pacgaImages)
+	main := cacheMain(dir)
+	if main == "" {
+		return fmt.Errorf("no shared cache in %s", dir)
+	}
+	at, err := imageAddresses(filepath.Join(dir, main), pacgaImages)
 	if err != nil {
 		return err
 	}
@@ -1460,7 +1464,7 @@ func refreshMacCachePatches(root string) error {
 		"System/Library/dyld",
 	} {
 		cand := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(cand, "dyld_shared_cache_arm64e")); err == nil {
+		if cacheMain(cand) != "" {
 			dir = cand
 			break
 		}
@@ -1488,7 +1492,10 @@ func refreshMacCachePatches(root string) error {
 // system has them (APFS: only the blocks the preparation changes take space), for
 // prepareCache to prepare: the main file and its subcaches, not the symbols, the atlas or
 // what other tools leave beside them (ipsw's .a2s).
-var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(\.[0-9]+(\.dyld[a-z]+)?)?$`)
+// The cache's files: the A20 Pro's cache has _x1 in its name (dyld_shared_cache_arm64e_x1
+// and its subcaches), and those files are prepared like the others: the slide and the
+// instructions the host lacks are applied to them too.
+var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(_x1)?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
 
 func cloneCache(src, dir string) error {
 	all, err := filepath.Glob(filepath.Join(src, "dyld_shared_cache_arm64e*"))

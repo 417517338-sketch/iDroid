@@ -144,6 +144,9 @@ int to_host_prot(uint32_t p) {
   return r;
 }
 
+// How many files of the cache are mapped: the log says the count, not each file.
+static int g_cache_files = 0;
+
 void map_cache_file(const char* host_path, bool first) {
   int fd = open(host_path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) fatal("open %s: %s", host_path, strerror(errno));
@@ -199,9 +202,9 @@ void map_cache_file(const char* host_path, bool first) {
     }
     ILOG(kLoad, "cache %s: %#llx+%#llx prot %u", strrchr(host_path, '/') + 1,
          (unsigned long long)cm.addr, (unsigned long long)cm.size, cm.init_prot);
-    logf("ikernel: the cache's %s at %#llx+%#llx is mapped %u (init %u max %u)",
-         strrchr(host_path, '/') + 1, (unsigned long long)cm.addr, (unsigned long long)cm.size,
-         to_host_prot(prot), cm.init_prot, cm.max_prot);
+    // The cache is eighty files: one line for each of them buries what the log is read
+    // for. The count and the base are enough to tell the cache is there.
+    ++g_cache_files;
   }
   if (first) {
     memcpy(g_cache.uuid, hdr + 0x58, 16);
@@ -668,6 +671,7 @@ void map_shared_cache(const char* guest_dir) {
   g_nro_ranges = 0;
   g_cache_ready = false;
   g_cache_overflow = false;
+  g_cache_files = 0;
   snprintf(g_cache_dir, sizeof g_cache_dir, "%s", guest_dir);
   char host[path::kMax];
   if (path::resolve(guest_dir, true, host) != 0) fatal("cache dir %s", guest_dir);
@@ -687,6 +691,8 @@ void map_shared_cache(const char* guest_dir) {
     map_cache_file(p, false);
   }
   closedir(d);
+  logf("ikernel: the cache's %d files are mapped, base %#llx", g_cache_files,
+       (unsigned long long)g_cache.base);
   g_cache_metal = needs_metal();
   if (g_cache_metal) {
     // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
