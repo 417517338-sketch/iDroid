@@ -1450,6 +1450,18 @@ static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, ui
 }
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
+  // What the guest asks the kernel for, in order. The dyld's way into the shared cache
+  // is not known, so it is watched rather than guessed: every call, with its name and
+  // its first arguments, until the guest has asked for a few hundred of them.
+  {
+    static std::atomic<uint32_t> seen{0};
+    uint32_t n_seen = seen.load(std::memory_order_relaxed);
+    if (n_seen < 400) {
+      seen.store(n_seen + 1, std::memory_order_relaxed);
+      logf("ikernel: call %u: %s(%#llx, %#llx, %#llx)", n_seen, bsd_name(n),
+           (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2]);
+    }
+  }
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
