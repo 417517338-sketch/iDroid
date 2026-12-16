@@ -1279,6 +1279,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   log_guest_context(m.pc, reinterpret_cast<const uint64_t*>(m.regs));
   dump_crashing_image(m.pc);
   dump_cache_header();
+  loader::dump_cache_maps();
   log_guest_frames(m.regs[29]);
   log_crash_messages();
 }

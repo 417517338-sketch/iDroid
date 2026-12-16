@@ -147,6 +147,49 @@ int to_host_prot(uint32_t p) {
 // How many files of the cache are mapped: the log says the count, not each file.
 static int g_cache_files = 0;
 
+// Every mapping of the cache's files, and which file it is. The cache's image list gives
+// the offset of each image's path in its file, and the path's text is only readable once
+// the file's own mapping is known: the files are separate, and the main one's header
+// covers only its first part.
+constexpr int kMaxCacheMaps = 1024;
+struct CacheMap {
+  uint64_t addr, size, file_off;
+  uint32_t prot;
+  int file_idx;
+};
+CacheMap g_cache_maps[kMaxCacheMaps];
+int g_n_cache_maps = 0;
+char g_cache_file_names[128][128];
+int g_n_cache_files_named = 0;
+
+void dump_cache_maps() {
+  if (!g_n_cache_maps) return;
+  const char* path = "cache-maps.txt";
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    logf("  cannot write %s: %s", path, strerror(errno));
+    return;
+  }
+  char line[320];
+  int n = snprintf(line, sizeof line, "%d files, %d mappings\n", g_n_cache_files_named,
+                   g_n_cache_maps);
+  write(fd, line, n);
+  for (int i = 0; i < g_n_cache_files_named; ++i) {
+    const char* base = strrchr(g_cache_file_names[i], '/');
+    n = snprintf(line, sizeof line, "file %d %s\n", i, base ? base + 1 : g_cache_file_names[i]);
+    write(fd, line, n);
+  }
+  for (int i = 0; i < g_n_cache_maps; ++i) {
+    const CacheMap& m = g_cache_maps[i];
+    n = snprintf(line, sizeof line, "map %d %#018llx %#018llx fileoff %#018llx prot %x\n",
+                 m.file_idx, (unsigned long long)m.addr, (unsigned long long)m.size,
+                 (unsigned long long)m.file_off, m.prot);
+    write(fd, line, n);
+  }
+  close(fd);
+  logf("  cache-maps.txt: %d files, %d mappings", g_n_cache_files_named, g_n_cache_maps);
+}
+
 void map_cache_file(const char* host_path, bool first) {
   int fd = open(host_path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) fatal("open %s: %s", host_path, strerror(errno));
@@ -156,6 +199,11 @@ void map_cache_file(const char* host_path, bool first) {
     return;
   }
   int wr_file_idx = -1;
+  int file_idx = -1;
+  if (g_n_cache_files_named < 128) {
+    file_idx = g_n_cache_files_named++;
+    snprintf(g_cache_file_names[file_idx], sizeof g_cache_file_names[file_idx], "%s", host_path);
+  }
   uint32_t moff = rd<uint32_t>(hdr + 0x10), mcount = rd<uint32_t>(hdr + 0x14);
   for (uint32_t i = 0; i < mcount; ++i) {
     uint8_t m[32];
@@ -174,6 +222,14 @@ void map_cache_file(const char* host_path, bool first) {
                    MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(cm.file_off));
     if (r == MAP_FAILED) fatal("map %s @%#llx: %s", host_path, (unsigned long long)cm.addr, strerror(errno));
     vm::mark(cm.addr, cm.size, true);
+    if (g_n_cache_maps < kMaxCacheMaps) {
+      CacheMap& rec = g_cache_maps[g_n_cache_maps++];
+      rec.addr = cm.addr;
+      rec.size = cm.size;
+      rec.file_off = cm.file_off;
+      rec.prot = prot;
+      rec.file_idx = file_idx;
+    }
     memobj::bump_maps_gen();
     if (first && (!g_cache.base || cm.addr < g_cache.base)) g_cache.base = cm.addr;
     if ((cm.addr & (vm::kPage - 1)) || (cm.size & (vm::kPage - 1))) {
