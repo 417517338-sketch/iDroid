@@ -242,11 +242,23 @@ void make_dynamic_region(const char* guest_dir) {
   memcpy(p + 16, fsid, 8);
   memcpy(p + 24, objid, 8);
   // The OS cryptex's path is empty where the cache is on the System volume (watchOS).
-  static const char kCryptex[] = "/System/Cryptexes/OS";
-  bool cryptex = strncmp(guest_dir, kCryptex, sizeof kCryptex - 1) == 0;
+  // The OS cryptex's path, as the guest sees it: the dyld looks for the cache in it, and a
+  // phone's system volume keeps the cache in one. The path is taken from the directory the
+  // cache was found in, so the two agree whichever volume it is on. Where the cache is on
+  // the system volume itself (a watch) there is no cryptex to name.
+  static const char* const kCryptexRoots[] = {
+      "/private/preboot/Cryptexes/OS",
+      "/System/Volumes/Preboot/Cryptexes/OS",
+      "/System/Cryptexes/OS",
+  };
+  const char* cryptex = "";
+  for (const char* root : kCryptexRoots) {
+    size_t n = strlen(root);
+    if (strncmp(guest_dir, root, n) == 0) { cryptex = root; break; }
+  }
   uint32_t cryptex_off = 80;
   memcpy(p + 32, &cryptex_off, 4);
-  strcpy(reinterpret_cast<char*>(p + cryptex_off), cryptex ? kCryptex : "");
+  strcpy(reinterpret_cast<char*>(p + cryptex_off), cryptex);
   uint32_t cache_off = 256;
   memcpy(p + 36, &cache_off, 4);
   strcpy(reinterpret_cast<char*>(p + cache_off), cache_guest_path());
@@ -646,7 +658,12 @@ const char* known_path(uint64_t dev, uint64_t ino) {
 
 const char* shared_cache_dir() {
   // iOS keeps the cache in the OS cryptex; watchOS keeps it on System; macOS uses System/Library/dyld.
+  // A phone of iOS 26 and later keeps it in the preboot volume's cryptex, whose path in the
+  // guest is /private/preboot/Cryptexes/OS (the firmware's files are there, as the file
+  // system shows); that is the one the A20 Pro's system has, and the dyld is told where
+  // the cryptex is (make_dynamic_region), so the two have to agree.
   static const char* const kDirs[] = {
+      "/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
       "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
       "/System/Cryptexes/OS/System/Library/dyld",
       "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
@@ -658,6 +675,7 @@ const char* shared_cache_dir() {
     char host[path::kMax];
     if (path::resolve(d, true, host) != 0) continue;
     if (!main_cache_file(host)[0]) continue;
+    logf("ikernel: the cache is in %s", d);
     return found = d;
   }
   return found = kDirs[0];
