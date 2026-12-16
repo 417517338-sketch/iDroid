@@ -1161,7 +1161,12 @@ static void dump_crashing_image(uint64_t pc) {
       memcpy(&fileoff, cmds + at + 40, 8);
       memcpy(&filesize, cmds + at + 48, 8);
       memcpy(&initprot, cmds + at + 56, 4);
-      const bool wanted = strncmp(name, "__TEXT", 6) == 0 || strncmp(name, "__DATA", 6) == 0;
+      // The TPRO_CONST segment is where the dyld keeps its own allocator: the pool it
+      // hands out memory from, the metadata that chains its free blocks, and the
+      // objects it has already made. A crash inside the dyld's allocator says nothing
+      // about what the allocator's state was, so it goes out with the rest.
+      const bool wanted = strncmp(name, "__TEXT", 6) == 0 || strncmp(name, "__DATA", 6) == 0 ||
+                          strncmp(name, "__TPRO_CONST", 16) == 0;
       if (wanted && filesize && filesize < (64u << 20)) {
         const uint64_t start = vmaddr;
         const uint64_t end = vmaddr + vmsize;
