@@ -770,16 +770,19 @@ void fill_image_table() {
   // back). The notifier goes in the table's own segment, where there is room after it
   // (the segment is 0x2f20 bytes and the table is 0x170), so that nothing has to be
   // allocated for it either.
-  uint32_t count = g_cache.images_count;
-  memcpy(reinterpret_cast<uint8_t*>(info_addr + 0x04), &count, 4);
-  memcpy(reinterpret_cast<uint8_t*>(info_addr + 0x08), &array, 8);
-  const uint64_t notifier = info_addr + 0x200;
-  memset(reinterpret_cast<uint8_t*>(notifier), 0, 64);
-  memcpy(reinterpret_cast<uint8_t*>(info_addr + 0x48), &notifier, 8);
+  // The kernel does not fill the table. On a device XNU does fill it, but what XNU
+  // puts there is the process's own array of dyld_image_info (24 bytes an entry: the
+  // header, the path and the date), and the dyld reads whatever is at infoArray as that
+  // array. What the cache holds is a different list (32 bytes an entry: the uuid, the
+  // address and the size), so handing that over makes the dyld read it at the wrong
+  // stride and make images of it. The dyld has its own walk over the cache's list (it
+  // reads the cache's imagesOffset and imagesCount out of its header), and the table is
+  // its to fill: the dyld that runs from the cache is told where the table is, and writes
+  // it. Upstream iDroid leaves it to the dyld as well.
   g_all_image_info = info_addr;
-  logf("ikernel: the image table: %u images at %#llx, the table at %#llx, the notifier at %#llx",
-       count, (unsigned long long)array, (unsigned long long)info_addr,
-       (unsigned long long)notifier);
+  logf("ikernel: the image table: %u images in the cache at %#llx; the dyld fills the table "
+       "at %#llx itself", g_cache.images_count, (unsigned long long)array,
+       (unsigned long long)info_addr);
 }
 
 uint64_t all_image_info_addr() { return g_all_image_info; }
@@ -1212,10 +1215,21 @@ uint64_t cache_dyld_entry() { return g_cache_ready ? g_cache.dyld_entry : 0; }
 
 // The places in the cache's dyld that decide whether the cache is found and whether its
 // images are registered. Where dyld stops is what a crash in it is about, so these places
-// are watched: each one, when it is reached, says so. The offsets are inside dyld and
-// come from its disassembly (dyld+0x1a98 checks the cache's magic and registers the
-// subcaches, dyld+0x5645c walks the cache's image list, dyld+0x46b10 is where the crash
-// is); the entry is the address the cache's header gives.
+// are watched: each one, when it is reached, says so.
+//
+// The offsets are inside dyld and come from the disassembly of the dyld of this cache
+// (the one in the log of 2026-12-17: its Mach-O header is at 0x18047d000):
+//   +0x1ac0  the place that compares the cache's magic with "dyld_v1"
+//   +0x46b10 the place that moves the dyld's image table from one place to another
+//   +0x56458 the place that walks the cache's image list (it reads the cache's
+//            imagesOffset at 0x1c0 and its imagesCount at 0x1c4, and steps 32 bytes
+//            an entry)
+//   +0xe75c  the place that makes the process snapshot (the Atlas "process.plist"),
+//            which is where the crash of that day was
+// The offsets of the first two were the ones of the dyld of another phone and pointed
+// into the middle of an instruction (one of them onto a trap), so they never fired and
+// the dyld looked as if it had not got that far; they are measured on this dyld now.
+// The entry is the address the cache's header gives.
 void watch_dyld_path() {
   static bool watched = false;
   if (watched || !g_cache.dyld_mh) return;
@@ -1223,9 +1237,10 @@ void watch_dyld_path() {
   struct Point { uint64_t addr; const char* what; };
   const Point points[] = {
       {g_cache.dyld_entry, "the entry dyld starts at"},
-      {g_cache.dyld_mh + 0x1a98, "the cache's header is read and its subcaches registered"},
-      {g_cache.dyld_mh + 0x5645c, "the cache's image list is walked"},
-      {g_cache.dyld_mh + 0x46b10, "the function the crash is in"},
+      {g_cache.dyld_mh + 0x1ac0, "the cache's magic is compared"},
+      {g_cache.dyld_mh + 0x46b10, "the dyld's image table is touched"},
+      {g_cache.dyld_mh + 0x56458, "the cache's image list is walked"},
+      {g_cache.dyld_mh + 0xe75c, "the process snapshot is made"},
   };
   for (const Point& p : points) {
     if (!p.addr) continue;
@@ -1235,24 +1250,18 @@ void watch_dyld_path() {
   probes_arm();
 }
 
-// The dyld in the cache keeps the segment it builds its allocator in at a fixed address
-// (the one the standalone dyld uses) and asks the host to make it writable before it does.
-// Nothing of ours is there, so the request fails and the allocator stays empty: every
-// allocation the dyld makes then fails, and it walks on the null pointer it got.
+// The dyld in the cache keeps the segment it builds its allocator in (__TPRO_CONST) and
+// asks the host to make it writable before it does. The segment is part of the dyld's own
+// image in the cache, and the cache's mapping says where it may be written, so the
+// mapping of the cache already covers it. Nothing extra is needed here.
 void map_dyld_allocator_section() {
-  constexpr uint64_t kAddr = 0x1040c8000ull, kLen = 0x200f0ull;
-  if (!vm::range_in_guest(kAddr, kLen)) return;
-  if (!vm::is_free(kAddr, kLen)) return;
-  void* r = mmap(reinterpret_cast<void*>(kAddr), kLen, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-  if (r == MAP_FAILED) {
-    logf("ikernel: the dyld's allocator section at %#llx could not be mapped: %s",
-         (unsigned long long)kAddr, strerror(errno));
-    return;
-  }
-  vm::mark(kAddr, kLen, true);
-  logf("ikernel: the dyld's allocator section at %#llx+%#llx is mapped writable",
-       (unsigned long long)kAddr, (unsigned long long)kLen);
+  // Nothing to do: the section the dyld builds its allocator in is the __TPRO_CONST
+  // segment of the dyld's own image in the cache (0x1edc2c0c0 for the A20 Pro's dyld,
+  // which its Mach-O header gives), and that segment is mapped with the cache, writable
+  // where the cache says it may be written. The fixed address this used to map
+  // (0x1040c8000) is the one the dyld outside the cache uses; the dyld that runs from the
+  // cache does not, so the mapping was a piece of the guest's address space taken for
+  // nothing.
 }
 
 int map_executable(const char* guest_path, Image* out) { return map_macho(guest_path, 2, out); }

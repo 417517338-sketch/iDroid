@@ -59,6 +59,7 @@ HOST_TESTS="
   cputopotest
   iosurfacetest
   plainformtest
+  allocchaintest
   regiontest
   commpagetest
   aiotest
