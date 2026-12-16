@@ -766,11 +766,13 @@ void fill_image_table() {
     // vm::allocate books the pages; it does not map them. A write into them from the
     // kernel faults, where the guest's own writes fault them in through the handler.
     // So they are mapped here, as the guest's pages are.
-    void* mapped = mmap(reinterpret_cast<void*>(array), bytes, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    if (mapped == MAP_FAILED) {
-      logf("ikernel: the image table: the list cannot be mapped at %#llx: %s",
-           (unsigned long long)array, strerror(errno));
+    // The pages are written the kernel's way: vm::write_code makes them writable and
+    // leaves them mapped. Mapping them by hand would leave the vm's books and the map
+    // disagreeing, and the guest's next fault on that page would fault the kernel --
+    // which is what happened when the copy was done by hand.
+    if (!vm::write_code(array, reinterpret_cast<const void*>(src), bytes)) {
+      logf("ikernel: the image table: the list cannot be written at %#llx",
+           (unsigned long long)array);
       array = src;  // the cache's own list, read-only for the dyld
       logf("ikernel: the image table: the list stays in the cache at %#llx",
            (unsigned long long)array);
