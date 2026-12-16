@@ -47,11 +47,12 @@ final class LogShare {
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             // The images the kernel writes out when the guest crashes: their names carry the
             // segment's name ("dyld-TEXT.bin", "dyld-DATA_CONST.bin"), so they are found by
-            // their prefix rather than named one by one.
+            // their prefix rather than named one by one. The cache's header goes with them.
             File[] files = home.listFiles();
             if (files != null) for (File f : files) {
                 String n = f.getName();
-                if (n.startsWith("dyld-") && n.endsWith(".bin")) tail(out, n, f, 64L << 20);
+                if ((n.startsWith("dyld-") && n.endsWith(".bin")) || n.equals("cache-header.bin"))
+                    tail(out, n, f, 64L << 20);
             }
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
             logcat(out);

@@ -1198,6 +1198,29 @@ static void dump_crashing_image(uint64_t pc) {
   }
 }
 
+// The shared cache's header, written out: the map of the cache dyld is running from.
+// dyld reads the image list from it, and the list is empty in a crash like this one,
+// so the header is the thing to look at.
+static void dump_cache_header() {
+  const uint64_t base = loader::g_cache.base;
+  if (!base) return;
+  uint8_t head[0x200];
+  if (!read_guest(base, head, sizeof head)) {
+    logf("  cannot read the cache's header at %#llx", (unsigned long long)base);
+    return;
+  }
+  int fd = open("cache-header.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    logf("  cannot write cache-header.bin: %s", strerror(errno));
+    return;
+  }
+  if (write(fd, head, sizeof head) != static_cast<ssize_t>(sizeof head))
+    logf("  cache-header.bin: write failed");
+  close(fd);
+  logf("  cache-header.bin: the cache's header at %#llx, %u bytes", (unsigned long long)base,
+       (unsigned)sizeof head);
+}
+
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
@@ -1211,6 +1234,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
   log_guest_context(m.pc, reinterpret_cast<const uint64_t*>(m.regs));
   dump_crashing_image(m.pc);
+  dump_cache_header();
   log_guest_frames(m.regs[29]);
   log_crash_messages();
 }
