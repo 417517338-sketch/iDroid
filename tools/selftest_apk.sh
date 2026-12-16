@@ -47,6 +47,7 @@ check("libikernel.so 记下 guest 打开缓存的尝试", b"open %s: failed" in 
 check("libikernel.so 记下共享区映射请求", b"shared_region_map_and_slide_2_np: a0=" in ik)
 check("libikernel.so 记下共享区查询", b"shared_region_check_np(%#llx" in ik)
 check("libikernel.so 记下 dyld 登记镜像表", b"set_dyld_images(" in ik)
+check("libikernel.so 盯着 dyld 的路径", b"dyld's path" in ik)
 
 check("app 按前缀收集镜像段", b"dyld-" in dex)
 check("app 收集缓存头", b"cache-header.bin" in dex)

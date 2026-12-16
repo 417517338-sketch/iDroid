@@ -51,6 +51,8 @@ int map_dylinker(const char* guest_path, Image* out);
 // filesystem is the same program linked for its own layout, without the cache's prepared
 // allocator, and its own allocator state stays empty.
 uint64_t cache_dyld_entry();
+// Watches the places in the cache's dyld that find the cache and register its images.
+void watch_dyld_path();
 // Maps the segment the dyld builds its allocator in (see the kernel's loader.cpp).
 void map_dyld_allocator_section();
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
