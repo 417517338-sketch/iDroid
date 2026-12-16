@@ -11,12 +11,59 @@ namespace idroid::plain_forms {
 
 struct Lacks {
   bool address_pac, rcpc, cntpct;
+  // The arm64e-v8.7 instructions of the A20 Pro's binaries: no processor runs them yet.
+  bool arm64e_v87;
 };
 
 // The plain form of w, which does what ikernel does for it in software where the address keys are
 // off (isa_compat.cpp), or 0 where it has none or is no such instruction: as plainPauth, plainLdapr
 // and Options.NoPauth in tools/fwprep/cache.go have it for the shared cache.
 inline uint32_t plain_form(uint32_t w, Lacks lacks) {
+  if (lacks.arm64e_v87) {
+    // The A20 Pro's binaries (iOS 27 and later) have instructions of arm64e-v8.7 that no
+    // processor runs yet: the new return, in two encodings, and the M and Z variants of the
+    // pointer authentication family. The guest's keys are off, so what the return authenticates
+    // is authenticated already: it is a branch to x30. The authentication family leaves its
+    // register alone, like the rest of that family.
+    if ((w & 0xfff00000u) == 0x55200000u || (w & 0xfff00000u) == 0xf3a00000u) return 0xd65f03c0u;
+    const uint32_t pac = w & 0xffffe000u;
+    if (pac >= 0xdac18000u && pac <= 0xdac1f000u) return 0xd503201fu;
+    // The add with a shift, in the encoding of the slice: the opcode is the shift plus eight.
+    if ((w & 0xffe00000u) == 0x9a000000u || (w & 0xffe00000u) == 0x1a000000u) {
+      const uint32_t op = (w >> 10) & 0x3fu;
+      if (op >= 8 && op <= 15) {
+        const uint32_t shift = (op - 8) << 10;
+        return ((w & 0x80000000u) ? 0x8b000000u : 0x0b000000u) | (w & 0x001f0000u) | shift |
+               (w & 0x000003e0u) | (w & 31u);
+      }
+    }
+    // The subtract with a shift, in the encoding of the slice: the opcode is the shift plus eight.
+    if ((w & 0xffe00000u) == 0xda000000u || (w & 0xffe00000u) == 0x5a000000u) {
+      const uint32_t op = (w >> 10) & 0x3fu;
+      if (op >= 8 && op <= 15) {
+        return ((w & 0x80000000u) ? 0xcb000000u : 0x4b000000u) | (w & 0x001f0000u) | ((op - 8) << 10) |
+               (w & 0x000003e0u) | (w & 31u);
+      }
+    }
+    // The multiply and add, in the encoding of the slice: the addend's register is
+    // in bits 14:10 and bit 15 says whether the product is subtracted from it; the
+    // other three registers are the plain MADD's: the multiplier in bits 20:16, the
+    // multiplicand in bits 9:5 and the result in bits 4:0. The compiler's own
+    // assembler says so: maddpt x0,x1,x2,x3 is 0x9b620c20 and msubpt x0,x1,x2,x3 is
+    // 0x9b628c20, while the plain madd and msub are 0x9b020c20 and 0x9b220c20.
+    if ((w & 0xffe00000u) == 0x9b600000u || (w & 0xffe00000u) == 0x1b600000u) {
+      const uint32_t addend = (w >> 10) & 0x1fu;
+      const bool wide = (w & 0x80000000u) != 0;
+      const bool sub = (w & 0x8000u) != 0;
+      const uint32_t base = wide ? (sub ? 0x9b200000u : 0x9b000000u)
+                                 : (sub ? 0x1b200000u : 0x1b000000u);
+      return base | (addend << 10) | (w & 0x001f0000u) | (w & 0x000003e0u) | (w & 31u);
+    }
+    // The compare and select, in the encoding of the slice: the opcode says which of the four
+    // kinds it is, and the register takes the greater or the smaller of the two, with the flags
+    // of the compare. No one instruction does that, so it has no plain form: the kernel does it
+    // in software (isa_compat.cpp).
+  }
   if (lacks.address_pac) {
     if (w == 0xd65f0bffu || w == 0xd65f0fffu) return 0xd65f03c0u;  // RETAA, RETAB: RET
     const uint32_t branch = w & 0xffdff800u;
@@ -45,7 +92,12 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
 inline bool is_plain(uint32_t w) {
   return w == 0xd65f03c0u || w == 0xd503201fu || (w & 0xffdffc1fu) == 0xd61f0000u ||
          (w & 0xffc00000u) == 0xf9400000u || (w & 0xffe00000u) == 0xf8400000u ||
-         (w & 0x3ffffc00u) == 0x08dffc00u || (w & 0xffffffe0u) == 0xd53be040u;
+         (w & 0x3ffffc00u) == 0x08dffc00u || (w & 0xffffffe0u) == 0xd53be040u ||
+         (w & 0xffe00000u) == 0x8b000000u || (w & 0xffe00000u) == 0x0b000000u ||
+         (w & 0xffe00000u) == 0xcb000000u || (w & 0xffe00000u) == 0x4b000000u ||
+         (w & 0xffe00000u) == 0x9b000000u || (w & 0xffe00000u) == 0x1b000000u ||
+         (w & 0xffe00000u) == 0x9b200000u || (w & 0xffe00000u) == 0x1b200000u ||
+         (w & 0xffe00000u) == 0xeb000000u || (w & 0xffe00000u) == 0x6b000000u;
 }
 
 // Protected by the caller's lock. Keep only complete instruction words.

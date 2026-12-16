@@ -25,8 +25,31 @@ namespace idroid::isa_compat {
 namespace {
 
 bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
+// The arm64e-v8.7 instructions of the A20 Pro's binaries: no processor runs them yet, so they
+// are always written over and always done in software where the page cannot be.
+bool g_arm64e_v87 = true;
 std::atomic<bool> g_cntpct{false};
 std::array<uint64_t, 2> g_generic_key;
+
+// The instructions done in software, the last ones: the guest's values come from them, and a
+// wrong one is the reason for a fault far away. A ring, so that the oldest are the ones lost.
+struct Emulated {
+  uint64_t pc;
+  uint32_t insn;
+  uint64_t detail;  // what the instruction computed, for the ones that compute a value
+};
+constexpr int kEmulatedRing = 64;
+Emulated g_emulated[kEmulatedRing];
+std::atomic<unsigned> g_emulated_next{0};
+std::atomic<unsigned> g_emulated_count{0};
+// What the last emulated instruction computed, for the ones that compute a value.
+thread_local uint64_t g_last_detail = 0;
+
+void note_emulated(uint64_t pc, uint32_t insn, uint64_t detail) {
+  const unsigned at = g_emulated_next.fetch_add(1, std::memory_order_relaxed) % kEmulatedRing;
+  g_emulated[at] = {pc, insn, detail};
+  g_emulated_count.fetch_add(1, std::memory_order_relaxed);
+}
 
 fpsimd_context* fp_context(mcontext_t& m) {
   auto* p = m.__reserved;
@@ -136,14 +159,14 @@ plain_forms::CodeRanges g_ranges;
 Lock g_ranges_lock;
 
 plain_forms::Lacks lacks() {
-  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
+  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed), g_arm64e_v87};
 }
 
 // The trap at pc: true when its page has been rewritten and the instruction is to run again.
 bool rewrite_page(uint64_t pc) {
   static uint32_t words[vm::kPage / 4];  // (under the lock)
   const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !l.arm64e_v87) return false;
   Hold hold(g_ranges_lock);
   if (!g_ranges.contains(pc)) return false;
   const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
@@ -169,7 +192,7 @@ bool rewrite_page(uint64_t pc) {
 // The trap at pc was taken before another thread rewrote its page: the word is plain by now.
 bool rewritten_meanwhile(uint64_t pc) {
   const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !l.arm64e_v87) return false;
   Hold hold(g_ranges_lock);
   return g_ranges.contains(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
 }
@@ -353,7 +376,7 @@ void forget_all() {
   g_ranges.count = 0;
 }
 
-bool emulate(ucontext_t* uc) {
+bool emulate_one(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
   uint32_t insn;
   memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
@@ -371,6 +394,180 @@ bool emulate(ucontext_t* uc) {
     m.pc += 4;
     return true;
   }
+  // The arm64e-v8.7 instructions of the A20 Pro's binaries (iOS 27 and later): the new
+  // return, in two encodings, and the M and Z variants of the pointer authentication family
+  // (FEAT_PAuth3: PACMGA, AUTMGA, PACM, AUTM and their zero-modifier forms). No processor
+  // runs them yet: a host with the address and generic PAuth has all the flags below set,
+  // and would otherwise emulate nothing at all. Their plain form is written over the page
+  // they are in, so that the trap comes once for the page and not once for the instruction:
+  // the new return is in the end of every function, the authentication family in its start.
+  if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
+  {
+    const uint32_t pac = insn & 0xffffe000u;
+    if (pac >= 0xdac18000u && pac <= 0xdac1f000u) {  // PACMGA, AUTMGA, PACM, AUTM: no-ops
+      m.pc += 4;
+      return true;
+    }
+    if ((insn & 0xfff00000u) == 0x55200000u || (insn & 0xfff00000u) == 0xf3a00000u) {
+      // The new return: a branch to x30. The guest's keys are off, so what it authenticates
+      // is authenticated already.
+      const uint64_t target = m.regs[30];
+      if ((target & 3) || !vm::range_in_guest(target, 4)) return false;
+      m.pc = target;
+      return true;
+    }
+    if ((insn & 0xffe00000u) == 0xda000000u || (insn & 0xffe00000u) == 0x5a000000u) {
+      // The subtract with a shift, in the encoding of the slice: the opcode is the shift plus eight.
+      const uint32_t op = (insn >> 10) & 0x3fu;
+      if (op >= 8 && op <= 15) {
+        const unsigned rm = (insn >> 16) & 31;
+        const unsigned rn = (insn >> 5) & 31;
+        const unsigned rd = insn & 31;
+        const unsigned shift = op - 8;
+        const uint64_t a = rn == 31 ? m.sp : m.regs[rn];
+        const uint64_t b = rm == 31 ? m.sp : m.regs[rm];
+        const uint64_t diff = insn & 0x80000000u ? a - (b << shift)
+                                                : static_cast<uint32_t>(a) - (static_cast<uint32_t>(b) << shift);
+        if (rd != 31) m.regs[rd] = diff;
+        m.pc += 4;
+        return true;
+      }
+    }
+    if ((insn & 0xffe00000u) == 0x9b600000u || (insn & 0xffe00000u) == 0x1b600000u) {
+      // The multiply and add, in the encoding of the slice: the addend's register is
+      // in bits 14:10 and bit 15 says whether the product is subtracted from it.
+      const unsigned rm = (insn >> 16) & 31;
+      const unsigned rn = (insn >> 5) & 31;
+      const unsigned rd = insn & 31;
+      const unsigned addend = (insn >> 10) & 31;
+      const bool sub = (insn & 0x8000u) != 0;
+      const uint64_t a = rn == 31 ? m.sp : m.regs[rn];
+      const uint64_t b = rm == 31 ? m.sp : m.regs[rm];
+      const uint64_t c = addend == 31 ? m.sp : m.regs[addend];
+      uint64_t sum;
+      if (insn & 0x80000000u)
+        sum = sub ? c - a * b : a * b + c;
+      else
+        sum = sub ? static_cast<uint32_t>(c) - static_cast<uint32_t>(a) * static_cast<uint32_t>(b)
+                  : static_cast<uint32_t>(a) * static_cast<uint32_t>(b) + static_cast<uint32_t>(c);
+      if (rd != 31) m.regs[rd] = sum;
+      m.pc += 4;
+      return true;
+    }
+    if ((insn & 0xffe00000u) == 0x9ac00000u || (insn & 0xffe00000u) == 0x1ac00000u) {
+      // The compare and select, in the encoding of the slice: the opcode says which of the
+      // four kinds it is, and the register takes the greater or the smaller of the two, with
+      // the flags of the compare. The same library in the firmware of another phone (one
+      // without the slice) has a compare and a conditional select in place of it.
+      const uint32_t op = (insn >> 10) & 0x3fu;
+      if (op >= 24 && op <= 27) {
+        const unsigned rm = (insn >> 16) & 31;
+        const unsigned rn = (insn >> 5) & 31;
+        const unsigned rd = insn & 31;
+        const unsigned kind = op - 24;  // 0: gt, 1: hi, 2: lt, 3: lo
+        const bool signed_cmp = (kind & 1) == 0;  // gt and lt compare as signed
+        const bool greater = (kind & 2) == 0;      // gt and hi take the greater
+        const uint64_t a = rn == 31 ? m.sp : m.regs[rn];
+        const uint64_t b = rm == 31 ? m.sp : m.regs[rm];
+        uint64_t flags, result;
+        if (insn & 0x80000000u) {  // the whole register
+          const uint64_t diff = a - b;
+          flags = (static_cast<uint64_t>(diff >> 63) << 3) |
+                  (static_cast<uint64_t>(diff == 0) << 2) |
+                  (static_cast<uint64_t>(a >= b) << 1) |
+                  static_cast<uint64_t>(((a ^ b) & (a ^ diff)) >> 63);
+          const bool ordered =
+              signed_cmp ? static_cast<int64_t>(a) > static_cast<int64_t>(b) : a > b;
+          const bool lesser =
+              signed_cmp ? static_cast<int64_t>(a) < static_cast<int64_t>(b) : a < b;
+          result = greater ? (ordered ? a : b) : (lesser ? a : b);
+        } else {
+          const uint32_t x = static_cast<uint32_t>(a), y = static_cast<uint32_t>(b);
+          const uint32_t diff = x - y;
+          flags = (static_cast<uint64_t>(diff >> 31) << 3) |
+                  (static_cast<uint64_t>(diff == 0) << 2) |
+                  (static_cast<uint64_t>(x >= y) << 1) |
+                  static_cast<uint64_t>(((x ^ y) & (x ^ diff)) >> 31);
+          const bool ordered =
+              signed_cmp ? static_cast<int32_t>(x) > static_cast<int32_t>(y) : x > y;
+          const bool lesser =
+              signed_cmp ? static_cast<int32_t>(x) < static_cast<int32_t>(y) : x < y;
+          result = greater ? (ordered ? x : y) : (lesser ? x : y);
+        }
+        m.pstate = (m.pstate & ~0xf0000000ull) | (flags << 28);
+        if (rd != 31) m.regs[rd] = result;
+        g_last_detail = result;
+        m.pc += 4;
+        return true;
+      }
+    }
+    if ((insn & 0xffe00000u) == 0x9a000000u || (insn & 0xffe00000u) == 0x1a000000u) {
+      // The add with a shift, in the encoding of the slice: the opcode is the shift plus eight.
+      const uint32_t op = (insn >> 10) & 0x3fu;
+      if (op >= 8 && op <= 15) {
+        const unsigned rm = (insn >> 16) & 31;
+        const unsigned rn = (insn >> 5) & 31;
+        const unsigned rd = insn & 31;
+        const unsigned shift = op - 8;
+        const uint64_t a = rn == 31 ? m.sp : m.regs[rn];
+        const uint64_t b = rm == 31 ? m.sp : m.regs[rm];
+        uint64_t sum;
+        if (insn & 0x80000000u) {
+          sum = a + (b << shift);
+        } else {
+          sum = static_cast<uint32_t>(a) + (static_cast<uint32_t>(b) << shift);
+        }
+        if (rd != 31) m.regs[rd] = sum;
+        m.pc += 4;
+        return true;
+      }
+    }
+    if ((insn & 0xfff00000u) == 0x11c00000u || (insn & 0xfff00000u) == 0x91c00000u) {
+      // The select with an immediate: what the compiler of the A20 Pro emits in place of a
+      // compare, a move of the immediate and a conditional select. The same library in the
+      // firmware of another phone (one without the slice) has those three instructions; the
+      // register takes the greater or the smaller of the two, and the flags are the ones of
+      // the compare. The bits 20:18 say which of the four kinds it is: gt, hi, lt and lo.
+      // The bit 31 of the instruction says whether the compare is of the whole register.
+      const unsigned kind = (insn >> 18) & 7;
+      const unsigned rn = (insn >> 5) & 31;
+      const unsigned rd = insn & 31;
+      const uint64_t imm = (insn >> 10) & 0x3fu;
+      const bool signed_cmp = (kind & 1) == 0;  // gt and lt compare as signed
+      const bool greater = (kind & 2) == 0;      // gt and hi take the greater
+      const uint64_t value = rn == 31 ? m.sp : m.regs[rn];
+      uint64_t flags, result;
+      if (insn & 0x80000000u) {  // the whole register is compared
+        const uint64_t diff = value - imm;
+        flags = (static_cast<uint64_t>(diff >> 63) << 3) |
+                (static_cast<uint64_t>(diff == 0) << 2) |
+                (static_cast<uint64_t>(value >= imm) << 1) |
+                static_cast<uint64_t>(((value ^ imm) & (value ^ diff)) >> 63);
+        const bool ordered =
+            signed_cmp ? static_cast<int64_t>(value) > static_cast<int64_t>(imm) : value > imm;
+        const bool lesser =
+            signed_cmp ? static_cast<int64_t>(value) < static_cast<int64_t>(imm) : value < imm;
+        result = greater ? (ordered ? value : imm) : (lesser ? value : imm);
+      } else {  // the lower half of it
+        const uint32_t half = static_cast<uint32_t>(value);
+        const uint32_t diff = half - static_cast<uint32_t>(imm);
+        flags = (static_cast<uint64_t>(diff >> 31) << 3) |
+                (static_cast<uint64_t>(diff == 0) << 2) |
+                (static_cast<uint64_t>(half >= imm) << 1) |
+                static_cast<uint64_t>(((half ^ imm) & (half ^ diff)) >> 31);
+        const bool ordered =
+            signed_cmp ? static_cast<int32_t>(half) > static_cast<int32_t>(imm) : half > imm;
+        const bool lesser =
+            signed_cmp ? static_cast<int32_t>(half) < static_cast<int32_t>(imm) : half < imm;
+        result = greater ? (ordered ? half : imm) : (lesser ? half : imm);
+      }
+      m.pstate = (m.pstate & ~0xf0000000ull) | (flags << 28);
+      if (rd != 31) m.regs[rd] = result;
+      g_last_detail = result;
+      m.pc += 4;
+      return true;
+    }
+  }
   // PACGA where fwprep found the host's cores to disagree on it: UDF #(1<<15 | m<<10 | n<<5 | d), in
   // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
   if ((insn & 0xffff8000u) == 0x8000u && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)
@@ -387,6 +584,31 @@ bool emulate(ucontext_t* uc) {
     return ldapr(m, insn);
   if (g_address_pac && address_pac(m, insn)) return true;
   return rewritten_meanwhile(m.pc);
+}
+
+// The instructions the processor lacks and the kernel did in software are recorded, so that a
+// fault far from them can be traced back to the one that computed a wrong value.
+bool emulate(ucontext_t* uc) {
+  auto& m = uc->uc_mcontext;
+  const uint64_t pc = m.pc;
+  uint32_t insn;
+  memcpy(&insn, reinterpret_cast<void*>(pc), sizeof insn);
+  g_last_detail = 0;
+  if (!emulate_one(uc)) return false;
+  note_emulated(pc, insn, g_last_detail);
+  return true;
+}
+
+void dump_emulated() {
+  unsigned count = g_emulated_count.load(std::memory_order_relaxed);
+  if (count > kEmulatedRing) count = kEmulatedRing;
+  if (!count) return;
+  logf("ikernel: the %u instructions done in software (the oldest first):", count);
+  const unsigned next = g_emulated_next.load(std::memory_order_relaxed);
+  for (unsigned i = count; i-- > 0;) {
+    const Emulated& e = g_emulated[(next - 1 - i) % kEmulatedRing];
+    logf("  %#llx %08x -> %016llx", (unsigned long long)e.pc, e.insn, (unsigned long long)e.detail);
+  }
 }
 
 }  // namespace idroid::isa_compat

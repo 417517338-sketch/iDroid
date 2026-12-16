@@ -26,6 +26,9 @@ var panels = map[string][3]int{
 	"MacBookAir10,1": {2560, 1600, 227}, // MacBook Air 13" M1
 	// iPad mini (6th generation)
 	"iPad14,1": {1488, 2266, 326}, "iPad14,2": {1488, 2266, 326},
+	// iPhone Duo, the foldable: its inner (folding) panel. The outer one is
+	// 1398 x 2034 at 460 ppi; the app picks it when the host's foldable is closed.
+	"iPhone19,4": {1878, 2670, 430},
 }
 
 // writeIdentity writes or removes the identity beside the registry in dir, which is

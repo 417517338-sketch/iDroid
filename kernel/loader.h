@@ -46,6 +46,13 @@ struct Image {
 };
 // Maps /usr/lib/dyld (MH_DYLINKER) at a slide. Returns 0 or a Darwin errno.
 int map_dylinker(const char* guest_path, Image* out);
+// The entry of the dyld that lives in the shared cache (dyldInCacheEntry), 0 when there is
+// no cache: the dyld to run is the one in the cache, as on a real device; the copy in the
+// filesystem is the same program linked for its own layout, without the cache's prepared
+// allocator, and its own allocator state stays empty.
+uint64_t cache_dyld_entry();
+// Maps the segment the dyld builds its allocator in (see the kernel's loader.cpp).
+void map_dyld_allocator_section();
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
 // Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.

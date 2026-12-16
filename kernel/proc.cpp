@@ -463,7 +463,14 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   uint64_t lo, hi;
   uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
   loader::Image dyld;
-  if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
+  // The dyld that runs is the one in the shared cache, as on a real device: the copy in the
+  // filesystem has no cache behind it, and its allocator (the free list it hands out memory
+  // from) stays empty, so every allocation it makes fails and it walks on a null pointer.
+  uint64_t dyld_entry = loader::cache_dyld_entry();
+  if (!dyld_entry) {
+    if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
+    dyld_entry = dyld.entry;
+  }
 
   {
     shm::Hold h(g->lock);
@@ -477,10 +484,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     shm::wait(&self().suspend_seq, seq, -1);
   }
 
-  ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", path_buf, (unsigned long long)dyld.entry,
+  ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", path_buf, (unsigned long long)dyld_entry,
        (unsigned long long)sp);
   threads::GuestRegs r{};
-  r.pc = dyld.entry;
+  r.pc = dyld_entry;
   r.sp = sp;
   idroid_enter_guest_regs(&r.x[0]);
 }

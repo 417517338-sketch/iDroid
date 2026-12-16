@@ -48,16 +48,17 @@ constexpr int kMaxRoRanges = 256;
 
 struct WrMap {
   uint64_t addr, size, file_off;
-  uint32_t init_prot;
+  uint32_t init_prot, max_prot;
   int file_idx;
 };
 
 char g_cache_dir[256];
+char g_cache_main[64];
 
 // The cache's main file as the guest names it: in g_cache_dir, wherever that is.
 const char* cache_guest_path() {
   static char p[320];
-  snprintf(p, sizeof p, "%s/dyld_shared_cache_arm64e", g_cache_dir);
+  snprintf(p, sizeof p, "%s/%s", g_cache_dir, g_cache_main);
   return p;
 }
 char g_wr_files[kMaxWrFiles][path::kMax];
@@ -101,8 +102,38 @@ bool is_cache_file(const char* name) {
   if (strncmp(name, kPrefix, sizeof kPrefix - 1) != 0) return false;
   const char* dot = strrchr(name, '.');
   if (!dot) return true;
-  return strcmp(dot, ".atlas") != 0 && strcmp(dot, ".symbols") != 0 &&
-         strcmp(dot, ".map") != 0 && strcmp(dot, ".json") != 0;
+  // The .symbols file is a cache file too: it holds the local symbols the dyld reads.
+  return strcmp(dot, ".atlas") != 0 && strcmp(dot, ".map") != 0 && strcmp(dot, ".json") != 0;
+}
+
+// The cache's main file: dyld_shared_cache_arm64e, or dyld_shared_cache_arm64e_x1, the
+// newer cache format the A20 Pro's system ships (its header reads dyld_v1arm64ex1).
+// The subcaches are the same name with a number after it (dyld_shared_cache_arm64e.1,
+// dyld_shared_cache_arm64e_x1.01).
+bool is_main_cache_file(const char* name) {
+  static const char kBase[] = "dyld_shared_cache_arm64e";
+  if (strncmp(name, kBase, sizeof kBase - 1) != 0) return false;
+  const char* rest = name + sizeof kBase - 1;
+  if (!*rest) return true;
+  if (rest[0] != '_' || rest[1] != 'x') return false;
+  for (const char* p = rest + 2; *p; ++p)
+    if (*p < '0' || *p > '9') return false;
+  return rest[2] != 0;
+}
+
+// The name of the cache's main file in the host directory, empty where there is none.
+const char* main_cache_file(const char* host_dir) {
+  static char name[64];
+  name[0] = 0;
+  DIR* d = opendir(host_dir);
+  if (!d) return name;
+  while (dirent* e = readdir(d)) {
+    if (!is_main_cache_file(e->d_name)) continue;
+    // The plain name first, where there is one: it sorts before the "_x1" one.
+    if (!name[0] || strcmp(e->d_name, name) < 0) snprintf(name, sizeof name, "%s", e->d_name);
+  }
+  closedir(d);
+  return name;
 }
 
 int to_host_prot(uint32_t p) {
@@ -129,10 +160,14 @@ void map_cache_file(const char* host_path, bool first) {
     CacheMapping cm{rd<uint64_t>(m), rd<uint64_t>(m + 8), rd<uint64_t>(m + 16),
                     rd<uint32_t>(m + 24), rd<uint32_t>(m + 28)};
     if (!vm::range_in_guest(cm.addr, cm.size)) fatal("cache mapping %#llx outside the guest", (unsigned long long)cm.addr);
-    // __TPRO_CONST and __DATA_CONST start read-only; dyld makes them writable with
-    // mprotect when it must. TPRO hardware is not there: dyld is told so (no
-    // dyld_hw_tpro in apple[]).
-    void* r = mmap(reinterpret_cast<void*>(cm.addr), cm.size, to_host_prot(cm.init_prot),
+    // __TPRO_CONST and __DATA_CONST start read-only (init_prot), and on a device the CPU's
+    // TPRO keeps them read-only for everyone but the kernel's trusted writes. There is no
+    // TPRO here, and dyld is told so (no dyld_hw_tpro in apple[]), so it writes into its own
+    // allocator section without asking the host first. A segment the cache says may be
+    // written (max_prot) is therefore mapped writable.
+    uint32_t prot = cm.init_prot;
+    if (cm.max_prot & 2) prot |= 2;
+    void* r = mmap(reinterpret_cast<void*>(cm.addr), cm.size, to_host_prot(prot),
                    MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(cm.file_off));
     if (r == MAP_FAILED) fatal("map %s @%#llx: %s", host_path, (unsigned long long)cm.addr, strerror(errno));
     vm::mark(cm.addr, cm.size, true);
@@ -150,7 +185,8 @@ void map_cache_file(const char* host_path, bool first) {
         }
       }
       if (wr_file_idx >= 0 && g_nwr_maps < kMaxWrMaps) {
-        g_wr_maps[g_nwr_maps++] = {cm.addr, cm.size, cm.file_off, cm.init_prot, wr_file_idx};
+        g_wr_maps[g_nwr_maps++] = {cm.addr, cm.size, cm.file_off, cm.init_prot, cm.max_prot,
+                                   wr_file_idx};
       } else {
         g_cache_overflow = true;
       }
@@ -163,6 +199,9 @@ void map_cache_file(const char* host_path, bool first) {
     }
     ILOG(kLoad, "cache %s: %#llx+%#llx prot %u", strrchr(host_path, '/') + 1,
          (unsigned long long)cm.addr, (unsigned long long)cm.size, cm.init_prot);
+    logf("ikernel: the cache's %s at %#llx+%#llx is mapped %u (init %u max %u)",
+         strrchr(host_path, '/') + 1, (unsigned long long)cm.addr, (unsigned long long)cm.size,
+         to_host_prot(prot), cm.init_prot, cm.max_prot);
   }
   if (first) {
     memcpy(g_cache.uuid, hdr + 0x58, 16);
@@ -613,9 +652,10 @@ const char* shared_cache_dir() {
   static const char* found = nullptr;
   if (found) return found;
   for (const char* d : kDirs) {
-    char guest[path::kMax], host[path::kMax];
-    snprintf(guest, sizeof guest, "%s/dyld_shared_cache_arm64e", d);
-    if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return found = d;
+    char host[path::kMax];
+    if (path::resolve(d, true, host) != 0) continue;
+    if (!main_cache_file(host)[0]) continue;
+    return found = d;
   }
   return found = kDirs[0];
 }
@@ -633,12 +673,15 @@ void map_shared_cache(const char* guest_dir) {
   if (path::resolve(guest_dir, true, host) != 0) fatal("cache dir %s", guest_dir);
   DIR* d = opendir(host);
   if (!d) fatal("cache dir %s: %s", host, strerror(errno));
+  const char* main_name = main_cache_file(host);
+  if (!main_name[0]) fatal("no shared cache in %s", host);
+  snprintf(g_cache_main, sizeof g_cache_main, "%s", main_name);
   char main_path[path::kMax];
-  snprintf(main_path, sizeof main_path, "%s/dyld_shared_cache_arm64e", host);
+  snprintf(main_path, sizeof main_path, "%s/%s", host, main_name);
   map_cache_file(main_path, true);
   if (!g_cache.base) fatal("no shared cache at %s", main_path);
   while (dirent* e = readdir(d)) {
-    if (!is_cache_file(e->d_name) || strcmp(e->d_name, "dyld_shared_cache_arm64e") == 0) continue;
+    if (!is_cache_file(e->d_name) || strcmp(e->d_name, main_name) == 0) continue;
     char p[path::kMax];
     snprintf(p, sizeof p, "%s/%s", host, e->d_name);
     map_cache_file(p, false);
@@ -713,21 +756,32 @@ void reset_and_map_shared_cache(const char* guest_dir) {
       for (int m = 0; m < g_nwr_maps; ++m) {
         if (g_wr_maps[m].file_idx != f) continue;
         const WrMap& wm = g_wr_maps[m];
-        void* r = mmap(reinterpret_cast<void*>(wm.addr), wm.size, to_host_prot(wm.init_prot),
+        // Same rule as the first mapping: a segment the cache says may be written is
+        // mapped writable, whatever its initial protection says.
+        uint32_t prot = wm.init_prot;
+        if (wm.max_prot & 2) prot |= 2;
+        void* r = mmap(reinterpret_cast<void*>(wm.addr), wm.size, to_host_prot(prot),
                        MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(wm.file_off));
         if (r == MAP_FAILED)
           fatal("remap %s @%#llx: %s", g_wr_files[f], (unsigned long long)wm.addr, strerror(errno));
+        // The dyld writes its allocator into these segments: they must be writable, or the
+        // guest's write faults on a page it owns.
+        if (mprotect(r, wm.size, PROT_READ | PROT_WRITE) != 0)
+          logf("ikernel: the cache's segment at %#llx+%#llx could not be made writable: %s",
+               (unsigned long long)wm.addr, (unsigned long long)wm.size, strerror(errno));
         vm::mark(wm.addr, wm.size, true);
       }
       close(fd);
     }
     ILOG(kLoad, "shared cache reused (%d ro ranges kept, %d wr maps from %d files)",
          g_nro_ranges, g_nwr_maps, g_nwr_files);
+    map_dyld_allocator_section();
     return;
   }
   vm::reset();
   vm::clear_ro_cache_dirty();
   map_shared_cache(guest_dir);
+  map_dyld_allocator_section();
 }
 
 void rewrite_tpidrro(uint64_t addr, uint64_t len) {
@@ -973,6 +1027,28 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   out->dev = dev;
   out->ino = st.st_ino;
   return 0;
+}
+
+uint64_t cache_dyld_entry() { return g_cache_ready ? g_cache.dyld_entry : 0; }
+
+// The dyld in the cache keeps the segment it builds its allocator in at a fixed address
+// (the one the standalone dyld uses) and asks the host to make it writable before it does.
+// Nothing of ours is there, so the request fails and the allocator stays empty: every
+// allocation the dyld makes then fails, and it walks on the null pointer it got.
+void map_dyld_allocator_section() {
+  constexpr uint64_t kAddr = 0x1040c8000ull, kLen = 0x200f0ull;
+  if (!vm::range_in_guest(kAddr, kLen)) return;
+  if (!vm::is_free(kAddr, kLen)) return;
+  void* r = mmap(reinterpret_cast<void*>(kAddr), kLen, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  if (r == MAP_FAILED) {
+    logf("ikernel: the dyld's allocator section at %#llx could not be mapped: %s",
+         (unsigned long long)kAddr, strerror(errno));
+    return;
+  }
+  vm::mark(kAddr, kLen, true);
+  logf("ikernel: the dyld's allocator section at %#llx+%#llx is mapped writable",
+       (unsigned long long)kAddr, (unsigned long long)kLen);
 }
 
 int map_executable(const char* guest_path, Image* out) { return map_macho(guest_path, 2, out); }

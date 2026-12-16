@@ -31,6 +31,19 @@ DEVICES = {
             "141-10327-223.dmg.aea": 8388608000,
         },
     },
+    "iPhone19,4": {
+        "name": "iPhone Duo (iOS 27.2.1 / 24B91034)",
+        "url": (
+            "https://updates.cdn-apple.com/2026FallFCS/"
+            "a553d457-a2b6-4b9d-86f9-2f9d67631fd6/"
+            "iPhone19,4_27.2.1_24B91034_Restore.ipsw"
+        ),
+        "members": {
+            "Firmware/all_flash/DeviceTree.v68ap.im4p": 74466,
+            "141-28400-104.dmg.aea": 2415919104,
+            "141-28898-100.dmg.aea": 9529458688,
+        },
+    },
     "Watch7,1": {
         "name": "Apple Watch Series 9 (watchOS 27.2 / 24S118)",
         "url": (
