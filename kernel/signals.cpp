@@ -28,6 +28,7 @@
 #include <initializer_list>
 #include <linux/futex.h>
 
+#include "alloc_chain.h"
 #include "avc.h"
 #include "commpage.h"
 #include "darwin.h"
@@ -943,6 +944,42 @@ void read_guest_string(uint64_t addr, char* out, size_t cap) {
 
 }  // namespace
 
+// The dyld's own allocator: a pool of memory with a chain of metadata in front of each
+// block. The metadata says where the block before it is (_prev; the low bit set means it
+// is the pool itself) and where the next one starts (_next; two flags sit in its low
+// bits, 1 = this block is in use and 2 = it is the last one). The block follows its own
+// metadata. A chain that does not add up, or a block that overlaps another, is what a
+// crash in the allocator is about, so the chain is written out as it stands.
+static void dump_allocator_chain(uint64_t pool, uint64_t size) {
+  if (!pool || !size) return;
+  logf("ikernel: the dyld's allocator: the pool at %#llx+%#llx", (unsigned long long)pool,
+       (unsigned long long)size);
+  uint64_t at = pool;
+  for (uint32_t i = 0; i < 64; ++i) {
+    uint64_t meta[2];
+    if (!read_guest(at, meta, sizeof meta)) {
+      logf("ikernel:   block %u: the metadata at %#llx cannot be read", i,
+           (unsigned long long)at);
+      return;
+    }
+    const alloc_chain::Block b = alloc_chain::read(at, meta[0], meta[1]);
+    logf("ikernel:   block %u: metadata %#llx, data %#llx-%#llx (%llu bytes), prev %#llx, "
+         "next %#llx, %s%s", i, (unsigned long long)b.meta, (unsigned long long)b.data,
+         (unsigned long long)(b.data + b.size), (unsigned long long)b.size,
+         (unsigned long long)b.prev, (unsigned long long)b.next,
+         b.used ? "in use" : "free", b.last ? ", the last one" : "");
+    if (b.data + b.size > pool + size)
+      logf("ikernel:   the block reaches past the end of the pool (%llu bytes past it)",
+           (unsigned long long)(b.data + b.size - pool - size));
+    uint64_t next = 0;
+    if (!alloc_chain::next_meta(b, pool, size, &next)) {
+      if (!b.last) logf("ikernel:   the chain leaves the pool here");
+      return;
+    }
+    at = next;
+  }
+}
+
 // What the process's libraries left for the crash reporter: each image of the shared cache
 // may have a __crash_info section (crashreporter_annotations_t: a version, then pointers to
 // a message, a signature, a backtrace and a second message), where abort(), assertions,
@@ -1098,10 +1135,21 @@ bool probe_hit(ucontext_t* uc) {
 // pointers it held point at. A crash in the guest is usually a word that was never filled
 // in, so the memory those pointers name is as telling as the registers themselves.
 static void log_guest_context(uint64_t pc, const uint64_t* regs) {
+  // The instructions around the fault: the ones before it say where the guest came
+  // from and what it was doing, the ones after it say what it meant to do next.
   uint32_t insns[8];
   if (pc && read_guest(pc, insns, sizeof insns))
     logf("  insns @%#llx: %08x %08x %08x %08x %08x %08x %08x %08x", (unsigned long long)pc,
          insns[0], insns[1], insns[2], insns[3], insns[4], insns[5], insns[6], insns[7]);
+  uint32_t before_insns[16], after_insns[16];
+  if (pc >= 64 && read_guest(pc - 64, before_insns, sizeof before_insns)) {
+    logf("  insns before @%#llx:", (unsigned long long)(pc - 64));
+    for (uint32_t i = 0; i < 16; ++i) logf("    %08x", before_insns[i]);
+  }
+  if (read_guest(pc + 32, after_insns, sizeof after_insns)) {
+    logf("  insns after @#llx:", (unsigned long long)(pc + 32));
+    for (uint32_t i = 0; i < 16; ++i) logf("    %08x", after_insns[i]);
+  }
   // The global the fault was about: the instruction that loaded the pointer says where the
   // global itself is (a load from a base register with an immediate offset), and the words
   // around it are the other globals of that image.
@@ -1167,6 +1215,22 @@ static void dump_crashing_image(uint64_t pc) {
       // about what the allocator's state was, so it goes out with the rest.
       const bool wanted = strncmp(name, "__TEXT", 6) == 0 || strncmp(name, "__DATA", 6) == 0 ||
                           strncmp(name, "__TPRO_CONST", 16) == 0;
+      // The dyld's allocator: the pool it hands memory out from is a section of the TPRO
+      // segment of its own image. The chain of metadata in that pool says how much of it
+      // is used and whether the chain still makes sense.
+      if (strncmp(name, "__TPRO_CONST", 16) == 0) {
+        uint32_t nsects = 0;
+        memcpy(&nsects, cmds + at + 64, 4);
+        for (uint32_t i = 0; i < nsects && i < 16; ++i) {
+          const uint8_t* s = cmds + at + 72 + i * 80;
+          if (memcmp(s, "__allocator", 16)) continue;
+          uint64_t sec_addr = 0, sec_size = 0;
+          memcpy(&sec_addr, s + 32, 8);
+          memcpy(&sec_size, s + 40, 8);
+          dump_allocator_chain(sec_addr, sec_size);
+          break;
+        }
+      }
       if (wanted && filesize && filesize < (64u << 20)) {
         const uint64_t start = vmaddr;
         const uint64_t end = vmaddr + vmsize;
@@ -1288,6 +1352,10 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   // table are written out where they are made (dump_cache_maps, fill_image_table), not
   // from here.
   dump_crashing_image(m.pc);
+  // The instructions the host did in software for the guest: on a processor that lacks
+  // them the guest traps instead. Where they are, and what they computed, says whether
+  // the guest's own arithmetic is what went wrong.
+  isa_compat::dump_emulated();
   dump_cache_header();
   log_guest_frames(m.regs[29]);
   log_crash_messages();
