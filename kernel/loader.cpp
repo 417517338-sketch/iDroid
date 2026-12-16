@@ -31,6 +31,9 @@
 
 namespace idroid::loader {
 
+// The guest address of the dyld's image table, once it has been filled.
+static uint64_t g_all_image_info = 0;
+
 SharedCache g_cache;
 uint32_t g_platform = 2;  // PLATFORM_IOS by default; updated from LC_BUILD_VERSION
 
@@ -270,6 +273,9 @@ void map_cache_file(const char* host_path, bool first) {
     g_cache.size = rd<uint64_t>(hdr + 0xE8);  // sharedRegionSize
     g_cache.dynamic_offset = rd<uint64_t>(hdr + 0x1F0);
     g_cache.dynamic_size = rd<uint64_t>(hdr + 0x1F8);
+    // The cache's image list (dyld-1378: imagesOffset 0x1c0, imagesCount 0x1c4)
+    g_cache.images_off = rd<uint32_t>(hdr + 0x1C0);
+    g_cache.images_count = rd<uint32_t>(hdr + 0x1C4);
     struct stat st;
     fstat(fd, &st);
     // As the guest's stat reports it: dyld compares the two.
@@ -684,6 +690,82 @@ void patch_shared_cache_fast_svc() {
 }
 
 }  // namespace
+
+// The image table the dyld reads as its first act, and the kernel's notifier in it.
+//
+// XNU fills the table when it creates a process: the kernel tells the dyld where the
+// table is (osfmk/kern/task.c, set_all_image_info, called from mach_loader.c once the
+// dyld is mapped) and the dyld reads it from there. The list in it is the cache's own
+// image list, copied out of the cache; the kernel's notifier is registered in it as well
+// (the dyld puts its own clients there too: dyld+0x4af20 writes the head of that list
+// into the table's field at +0x48).
+//
+// Without it the dyld finds an empty table on its first step and walks into it.
+void fill_image_table() {
+  const uint64_t mh = g_cache.dyld_mh;
+  if (!mh || !g_cache.images_count) return;
+
+  // The dyld's Mach-O, in the guest's memory: the section that holds the table.
+  uint32_t head[8];
+  if (!vm::range_in_guest(mh, sizeof head)) return;
+  memcpy(head, reinterpret_cast<uint8_t*>(mh), sizeof head);
+  if (head[0] != 0xfeedfacf) return;
+  static uint8_t cmds[1 << 16];
+  uint32_t sizeofcmds = head[5];
+  if (!sizeofcmds || sizeofcmds > sizeof cmds) return;
+  if (!vm::range_in_guest(mh + sizeof head, sizeofcmds)) return;
+  memcpy(cmds, reinterpret_cast<uint8_t*>(mh + sizeof head), sizeofcmds);
+  uint64_t info_addr = 0;
+  for (uint32_t at = 0, k = 0; k < head[4] && at + 8 <= sizeofcmds; ++k) {
+    uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
+    if (len < 8 || len > sizeofcmds - at) break;
+    if (cmd == 0x19 && len >= 72) {  // LC_SEGMENT_64
+      const uint8_t* seg = cmds + at;
+      uint32_t nsects = rd<uint32_t>(seg + 64);
+      if (nsects <= (len - 72) / 80) {
+        for (uint32_t i = 0; i < nsects; ++i) {
+          const uint8_t* s = seg + 72 + i * 80;
+          if (memcmp(s, "__all_image_info", 16)) continue;
+          info_addr = rd<uint64_t>(s + 32);
+        }
+      }
+    }
+    at += len;
+  }
+  if (!info_addr) {
+    logf("ikernel: the dyld has no __all_image_info section: the image table stays empty");
+    return;
+  }
+
+  // The list: the cache's own, copied out so the dyld has a table of its own.
+  const uint64_t bytes = static_cast<uint64_t>(g_cache.images_count) * 32;
+  const uint64_t src = g_cache.base + g_cache.images_off;
+  if (!vm::range_in_guest(src, bytes)) {
+    logf("ikernel: the cache's image list at %#llx+%llu is not there", (unsigned long long)src,
+         (unsigned long long)bytes);
+    return;
+  }
+  uint64_t array = vm::allocate(bytes, vm::kAllocHint);
+  if (!array) return;
+  memcpy(reinterpret_cast<uint8_t*>(array), reinterpret_cast<uint8_t*>(src), bytes);
+
+  // The table: how many images, the list, and the kernel's own notifier (a list head:
+  // the dyld walks it through the field at +0x20, so it ends there).
+  uint32_t count = g_cache.images_count;
+  memcpy(reinterpret_cast<uint8_t*>(info_addr + 0x04), &count, 4);
+  memcpy(reinterpret_cast<uint8_t*>(info_addr + 0x08), &array, 8);
+  uint64_t notifier = vm::allocate(64, vm::kAllocHint);
+  if (notifier) {
+    memset(reinterpret_cast<uint8_t*>(notifier), 0, 64);
+    memcpy(reinterpret_cast<uint8_t*>(info_addr + 0x48), &notifier, 8);
+  }
+  g_all_image_info = info_addr;
+  logf("ikernel: the image table: %u images at %#llx, the table at %#llx, the notifier at %#llx",
+       count, (unsigned long long)array, (unsigned long long)info_addr,
+       (unsigned long long)notifier);
+}
+
+uint64_t all_image_info_addr() { return g_all_image_info; }
 
 namespace {
 struct KnownFile { uint64_t dev, ino; char path[path::kMax]; };
