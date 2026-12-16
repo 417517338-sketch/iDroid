@@ -593,7 +593,10 @@ func fatalFirst(out []byte) string {
 		rest = append(rest, l)
 	}
 	if fatal == "" {
-		return lastLines(out, 10)
+		return lastLines(out, 3)
 	}
-	return fatal + " (" + strings.Join(rest, " ") + ")"
+	// One line: the rest is in the log, where the user can look at it. A screen full of
+	// the kernel's words hides the one that says what went wrong.
+	_ = rest
+	return fatal
 }
