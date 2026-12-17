@@ -53,9 +53,18 @@ int map_dylinker(const char* guest_path, Image* out);
 // filesystem is the same program linked for its own layout, without the cache's prepared
 // allocator, and its own allocator state stays empty.
 uint64_t cache_dyld_entry();
-// The image table the dyld in the cache works with: the copy on the disk is mapped and
-// its table is copied into the one in the cache, as the dyld on the disk does on a device.
-void prepare_cache_dyld_image_info();
+// The image table the dyld in the cache works with: the table of the copy on the disk is
+// read and the one in the cache is compared with it, as the dyld on the disk does on a
+// device. The copy on the disk is the one the caller has mapped (the same one the guest
+// runs), so that what is written out is what the guest works with.
+void prepare_cache_dyld_image_info(const Image& onDisk);
+
+// The dyld on the disk: where it was mapped, how big it is and where its file is. The
+// crash report writes it out: a crash in it is about the data it found in itself.
+extern uint64_t g_disk_dyld_base;  // the slide it was mapped at
+extern uint64_t g_disk_dyld_size;  // the size of its image
+extern uint64_t g_disk_dyld_mh;    // its mach_header_64
+extern char g_disk_dyld_path[256];  // the guest path it was mapped from
 uint64_t all_image_info_addr();
 // Every mapping of the cache's files, written out: which file a byte of the cache is in.
 void dump_cache_maps();
