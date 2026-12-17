@@ -66,6 +66,25 @@ bool is_log_file(int fd, const char* path) {
   return r == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
+namespace {
+// The file the words go into, and how much of it there may be.
+int g_words_fd = -1;
+size_t g_words_len = 0;
+constexpr size_t kWordsMax = 4u << 20;
+}  // namespace
+
+void note_words(const char* s, size_t n) {
+  if (!s || !n) return;
+  if (g_words_fd < 0) {
+    g_words_fd = open("dyld-guest-out.bin", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (g_words_fd < 0) return;
+    logf("ikernel: the words of this guest go into %s", "dyld-guest-out.bin");
+  }
+  if (g_words_len >= kWordsMax) return;
+  ssize_t ignored = write(g_words_fd, s, n);
+  if (ignored > 0) g_words_len += static_cast<size_t>(ignored);
+}
+
 void vlogf(const char* fmt, va_list ap) {
   char buf[4608];
   int n = vsnprintf(buf, sizeof buf - 1, fmt, ap);
@@ -74,6 +93,7 @@ void vlogf(const char* fmt, va_list ap) {
   if (n == 0 || buf[n - 1] != '\n') buf[n++] = '\n';
   ssize_t ignored = write(kLogFd, buf, n);
   (void)ignored;
+  note_words(buf, static_cast<size_t>(n));
 }
 
 void logf(const char* fmt, ...) {

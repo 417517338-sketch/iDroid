@@ -1497,10 +1497,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return net_dgram_write(fd, &iov, 1);
       }
       long r = write(fd, buf, len);
-      if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2)) {
-        // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
-        logf("[pid %d fd %d] %.*s", proc::self_pid(), fd,
-             static_cast<int>(len > 900 ? 900 : len), static_cast<char*>(buf));
+      if (!guarded && (fd == 1 || fd == 2)) {
+        // What the guest prints goes into the kernel's log and into the file of the
+        // guest's words: the program's output would otherwise sit in a pipe that nobody
+        // reads until it ends, so a guest that is stopped or stuck says nothing.
+        note_words(static_cast<const char*>(buf), len);
+        if (r < 0 && errno == EBADF) {
+          // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
+          logf("[pid %d fd %d] %.*s", proc::self_pid(), fd,
+               static_cast<int>(len > 900 ? 900 : len), static_cast<char*>(buf));
+        }
       }
       return transfer(fd, true, host(r));
     }
