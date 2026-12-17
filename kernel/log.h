@@ -35,6 +35,13 @@ bool is_log_file(int fd, const char* path = nullptr);
 inline bool log_on(Log l) { return (g_log_mask & static_cast<uint32_t>(l)) != 0; }
 
 void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+// The kernel's own words and the guest's output also go into a file of their own, in the
+// working directory: "dyld-guest-out.bin". The app collects files whose names begin with
+// "dyld-", so this one comes with the log when the log is exported. It matters because
+// the program's output otherwise sits in a pipe that nobody reads until the program ends:
+// a guest that is told to stop loses everything it has said, and a guest that is stuck
+// says nothing at all until it is killed.
+void note_words(const char* s, size_t n);
 void vlogf(const char* fmt, va_list ap);
 [[noreturn]] void fatal(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
