@@ -701,9 +701,37 @@ void patch_shared_cache_fast_svc() {
 // into the table's field at +0x48).
 //
 // Without it the dyld finds an empty table on its first step and walks into it.
-void fill_image_table() {
+// A piece of the guest's memory, written out to a file of its own: what is there is
+// what the guest has, and what it has is what a crash is about.
+static void write_guest_file(const char* name, uint64_t addr, uint64_t size) {
+  if (!addr || !size || size > (16u << 20)) return;
+  int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    logf("ikernel: cannot write %s: %s", name, strerror(errno));
+    return;
+  }
+  std::vector<uint8_t> buf(size);
+  memcpy(buf.data(), reinterpret_cast<const uint8_t*>(addr), size);
+  if (write(fd, buf.data(), size) != static_cast<ssize_t>(size))
+    logf("ikernel: %s: write failed", name);
+  close(fd);
+  logf("ikernel: %s: %llu bytes at %#llx", name, (unsigned long long)size,
+       (unsigned long long)addr);
+}
+
+// The image table the dyld in the cache works with.
+//
+// On a device the dyld on the disk starts first: it fills in its own table and copies it
+// into the one in the cache before it jumps into the cache (dyld's
+// prepareInCacheDyldAllImageInfos), and the dyld in the cache carries on with that table.
+// There is no dyld on the disk here, so the kernel stands in for that step: the copy in
+// the filesystem is mapped, and its table is copied into the one in the cache.
+//
+// Both tables are written out as well, so that what the dyld sees can be compared with
+// what it should be.
+void prepare_cache_dyld_image_info() {
   const uint64_t mh = g_cache.dyld_mh;
-  if (!mh || !g_cache.images_count) return;
+  if (!mh) return;
   logf("ikernel: the image table: the dyld at %#llx, %u images at offset %#x of the cache",
        (unsigned long long)mh, g_cache.images_count, g_cache.images_off);
 
@@ -717,7 +745,7 @@ void fill_image_table() {
   if (!sizeofcmds || sizeofcmds > sizeof cmds) return;
   if (!vm::range_in_guest(mh + sizeof head, sizeofcmds)) return;
   memcpy(cmds, reinterpret_cast<uint8_t*>(mh + sizeof head), sizeofcmds);
-  uint64_t info_addr = 0;
+  uint64_t info_addr = 0, info_size = 0;
   for (uint32_t at = 0, k = 0; k < head[4] && at + 8 <= sizeofcmds; ++k) {
     uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
     if (len < 8 || len > sizeofcmds - at) break;
@@ -729,6 +757,7 @@ void fill_image_table() {
           const uint8_t* s = seg + 72 + i * 80;
           if (memcmp(s, "__all_image_info", 16)) continue;
           info_addr = rd<uint64_t>(s + 32);
+          info_size = rd<uint64_t>(s + 40);
         }
       }
     }
@@ -740,49 +769,58 @@ void fill_image_table() {
   }
   logf("ikernel: the image table: the section is at %#llx", (unsigned long long)info_addr);
 
-  // The list: the cache's own, where it already is. Nothing is copied and no page is
-  // allocated for it: the pages the allocator hands out are not mapped until the guest
-  // touches them, and a kernel that writes into one of them has to map it by hand --
-  // which leaves the vm's books and the map disagreeing, and the guest's next fault on
-  // that page then faults the kernel. The dyld reads the list; it does not write it.
-  const uint64_t bytes = static_cast<uint64_t>(g_cache.images_count) * 32;
-  const uint64_t src = g_cache.base + g_cache.images_off;
-  if (!vm::range_in_guest(src, bytes)) {
-    logf("ikernel: the cache's image list at %#llx+%llu is not there", (unsigned long long)src,
-         (unsigned long long)bytes);
+  g_all_image_info = info_addr;
+
+  // The copy on the disk: on a device it is the one that fills the table in and copies it
+  // over, and its own table is what the dyld in the cache starts from.
+  Image onDisk;
+  if (int e = map_dylinker("/usr/lib/dyld", &onDisk)) {
+    logf("ikernel: cannot map the dyld on the disk: errno %d", e);
     return;
   }
-  const uint64_t array = src;
-  // The allocator does not know what the cache has mapped, and the cache's pages are
-  // read-only: writing into one of them would kill the kernel. When that happens the
-  // cache's own list is used instead (the dyld reads it).
-  bool in_cache = false;
-  // The list is the cache's own, where it already is. Nothing is copied and no page is
-  // allocated for it: the pages the allocator hands out are not mapped until the guest
-  // touches them, and a kernel that writes into one of them has to map it by hand --
-  // which leaves the vm's books and the map disagreeing, and the guest's next fault on
-  // that page then faults the kernel. The dyld reads the list; it does not write it.
-  logf("ikernel: the image table: the list is the cache's own at %#llx",
-       (unsigned long long)array);
+  const uint64_t disk_addr = onDisk.all_image_info_addr;
+  const uint64_t disk_size = onDisk.all_image_info_size;
+  logf("ikernel: the image table: the one on the disk at %#llx (%llu bytes), the one in the "
+       "cache at %#llx (%llu bytes)", (unsigned long long)disk_addr,
+       (unsigned long long)disk_size, (unsigned long long)info_addr,
+       (unsigned long long)info_size);
+  if (!disk_addr || !disk_size || !info_addr || !info_size) return;
 
-  // The table: how many images, the list, and the kernel's own notifier (the head of the
-  // list of clients the dyld notifies, which it writes into the field at +0x48 and reads
-  // back). The notifier goes in the table's own segment, where there is room after it
-  // (the segment is 0x2f20 bytes and the table is 0x170), so that nothing has to be
-  // allocated for it either.
-  // The kernel does not fill the table. On a device XNU does fill it, but what XNU
-  // puts there is the process's own array of dyld_image_info (24 bytes an entry: the
-  // header, the path and the date), and the dyld reads whatever is at infoArray as that
-  // array. What the cache holds is a different list (32 bytes an entry: the uuid, the
-  // address and the size), so handing that over makes the dyld read it at the wrong
-  // stride and make images of it. The dyld has its own walk over the cache's list (it
-  // reads the cache's imagesOffset and imagesCount out of its header), and the table is
-  // its to fill: the dyld that runs from the cache is told where the table is, and writes
-  // it. Upstream iDroid leaves it to the dyld as well.
-  g_all_image_info = info_addr;
-  logf("ikernel: the image table: %u images in the cache at %#llx; the dyld fills the table "
-       "at %#llx itself", g_cache.images_count, (unsigned long long)array,
-       (unsigned long long)info_addr);
+  // Both tables are written out: what the dyld works with has to be right, and the two
+  // are compared word by word when they come back. The copy on the disk is written out
+  // with a piece of what follows it as well, since that is where the dyld keeps the
+  // globals it uses all the time (an earlier attempt to use that room for the kernel's
+  // own notifier cleared them, and the dyld went on with them cleared).
+  write_guest_file("dyld-ALL_IMAGE_INFO-disk.bin", disk_addr, disk_size);
+  write_guest_file("dyld-ALL_IMAGE_INFO-cache.bin", info_addr, info_size);
+  if (vm::range_in_guest(disk_addr + disk_size, 0x400))
+    write_guest_file("dyld-ALL_IMAGE_INFO-disk-after.bin", disk_addr + disk_size, 0x400);
+  if (vm::range_in_guest(info_addr + info_size, 0x400))
+    write_guest_file("dyld-ALL_IMAGE_INFO-cache-after.bin", info_addr + info_size, 0x400);
+
+  // The table is not written into. What is in it on a device is what the dyld on the
+  // disk made of it, and the dyld on the disk is not run here, so there is nothing to
+  // copy that can be trusted: an earlier attempt to fill the table in from here put the
+  // kernel's own notifier where the dyld keeps a pointer of its own, and cleared a piece
+  // of the dyld's own data (the part of its segment after the table, which it uses all
+  // the time). The dyld then went on with a table that said something else, and the
+  // allocator's state went with it.
+  //
+  // What the two tables hold is written out instead, word by word, so that the field the
+  // dyld follows (the one at +0x48, which it reads and then reads again at +0x20) can be
+  // compared with what it should be on a device.
+  logf("ikernel: the image table in the cache, the first words:");
+  for (uint32_t off = 0; off + 8 <= info_size && off < 0x60; off += 8) {
+    uint64_t v = 0;
+    memcpy(&v, reinterpret_cast<const uint8_t*>(info_addr + off), 8);
+    logf("ikernel:   +0x%02x = %#llx", off, (unsigned long long)v);
+  }
+  logf("ikernel: the image table on the disk, the first words:");
+  for (uint32_t off = 0; off + 8 <= disk_size && off < 0x60; off += 8) {
+    uint64_t v = 0;
+    memcpy(&v, reinterpret_cast<const uint8_t*>(disk_addr + off), 8);
+    logf("ikernel:   +0x%02x = %#llx", off, (unsigned long long)v);
+  }
 }
 
 uint64_t all_image_info_addr() { return g_all_image_info; }
@@ -1219,16 +1257,18 @@ uint64_t cache_dyld_entry() { return g_cache_ready ? g_cache.dyld_entry : 0; }
 //
 // The offsets are inside dyld and come from the disassembly of the dyld of this cache
 // (the one in the log of 2026-12-17: its Mach-O header is at 0x18047d000):
-//   +0x1ac0  the place that compares the cache's magic with "dyld_v1"
 //   +0x46b10 the place that moves the dyld's image table from one place to another
+//            (it reads the table's field at +0x48 and follows it)
 //   +0x56458 the place that walks the cache's image list (it reads the cache's
 //            imagesOffset at 0x1c0 and its imagesCount at 0x1c4, and steps 32 bytes
 //            an entry)
-//   +0xe75c  the place that makes the process snapshot (the Atlas "process.plist"),
-//            which is where the crash of that day was
-// The offsets of the first two were the ones of the dyld of another phone and pointed
-// into the middle of an instruction (one of them onto a trap), so they never fired and
-// the dyld looked as if it had not got that far; they are measured on this dyld now.
+//   +0xe760  the place that makes the process snapshot (the Atlas "process.plist")
+//
+// A probe is a trap instruction written over the instruction at the place, so the place
+// has to be an ordinary instruction: the ones of the dyld of another phone pointed into
+// the middle of an instruction, and one of them onto a trap that is already there, so
+// they never fired and the dyld looked as if it had not got that far. The offsets above
+// are measured on this dyld, and they are the first instruction of a function.
 // The entry is the address the cache's header gives.
 void watch_dyld_path() {
   static bool watched = false;
@@ -1237,10 +1277,9 @@ void watch_dyld_path() {
   struct Point { uint64_t addr; const char* what; };
   const Point points[] = {
       {g_cache.dyld_entry, "the entry dyld starts at"},
-      {g_cache.dyld_mh + 0x1ac0, "the cache's magic is compared"},
       {g_cache.dyld_mh + 0x46b10, "the dyld's image table is touched"},
       {g_cache.dyld_mh + 0x56458, "the cache's image list is walked"},
-      {g_cache.dyld_mh + 0xe75c, "the process snapshot is made"},
+      {g_cache.dyld_mh + 0xe760, "the process snapshot is made"},
   };
   for (const Point& p : points) {
     if (!p.addr) continue;

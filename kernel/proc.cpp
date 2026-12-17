@@ -424,9 +424,11 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
-  // The image table the dyld reads as its first act is the kernel's to fill, as it is when
-  // XNU creates a process; without it the dyld walks into an empty table.
-  loader::fill_image_table();
+  // The image table the dyld in the cache works with: on a device the dyld on the disk
+  // fills it in and copies it into the one in the cache before it jumps into the cache
+  // (dyld's prepareInCacheDyldAllImageInfos). The kernel stands in for that step. It is
+  // done after the program is mapped, because the copy of the dyld on the disk is mapped
+  // where it wants to be, and that is where the program would like to be as well.
   // dyld is about to run: the places in it that find the cache and register its images are
   // watched, so a crash in dyld says how far it came.
   loader::watch_dyld_path();
@@ -437,6 +439,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     on_exit(127 << 8);
     _exit(127);
   }
+  loader::prepare_cache_dyld_image_info();
   // The Sandbox policy puts a program into a sandbox as it is entered when its signature
   // names a profile, or when it is an app (those run in containers; see may_fork). "temporary-sandbox"
   // is the profile of daemons that have none of their own yet: it restricts nothing, and

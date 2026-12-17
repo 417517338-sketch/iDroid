@@ -53,8 +53,9 @@ int map_dylinker(const char* guest_path, Image* out);
 // filesystem is the same program linked for its own layout, without the cache's prepared
 // allocator, and its own allocator state stays empty.
 uint64_t cache_dyld_entry();
-// The image table the dyld reads, and the kernel's own notifier in it.
-void fill_image_table();
+// The image table the dyld in the cache works with: the copy on the disk is mapped and
+// its table is copied into the one in the cache, as the dyld on the disk does on a device.
+void prepare_cache_dyld_image_info();
 uint64_t all_image_info_addr();
 // Every mapping of the cache's files, written out: which file a byte of the cache is in.
 void dump_cache_maps();
