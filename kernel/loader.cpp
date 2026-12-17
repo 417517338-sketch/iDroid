@@ -1319,6 +1319,28 @@ void watch_dyld_path(uint64_t disk_entry) {
     probe_add(p.addr, 1, p.reg, p.off);
     logf("ikernel: dyld's path: %s at %#llx", p.what, (unsigned long long)p.addr);
   }
+  // The dyld on the disk has an allocator of its own: a pool of memory in its
+  // __TPRO_CONST segment, with a piece of metadata in front of every block. Its vector of
+  // images did not allocate (the capacity it had was not a capacity), and the block the
+  // allocator hands out was the same one every time, so the allocator is watched: where it
+  // hands out memory, and what it writes into the metadata. The offsets are in the dyld
+  // on the disk (its Mach-O header is at the image's base) and come from its symbol table.
+  if (g_disk_dyld_mh) {
+    struct DiskPoint { uint64_t off; const char* what; };
+    const DiskPoint disk_points[] = {
+        {0x8e38, "the dyld on the disk makes the table of its images"},
+        {0x9668, "the dyld on the disk asks its allocator for memory"},
+        {0x9d60, "the allocator of the dyld on the disk hands out a block"},
+        {0x9354, "the allocator of the dyld on the disk writes the metadata of a block"},
+        {0x9b7c, "the allocator of the dyld on the disk makes a new piece of metadata"},
+        {0x9e88, "the metadata of the block, after the allocator wrote it"},
+    };
+    for (const DiskPoint& p : disk_points) {
+      const uint64_t addr = g_disk_dyld_mh + p.off;
+      probe_add(addr, 8, 0, 0, 8);
+      logf("ikernel: dyld's path: %s at %#llx", p.what, (unsigned long long)addr);
+    }
+  }
   probes_arm();
 }
 

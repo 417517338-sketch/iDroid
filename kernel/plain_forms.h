@@ -62,6 +62,12 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
     // of the compare. No one instruction does that, so it has no plain form: the kernel does it
     // in software (isa_compat.cpp).
   }
+  // The MTE instructions (FEAT_MTE): the guest's memory carries no tags, so they are
+  // nops (a host without MTE would die of them). The encodings come from the compiler:
+  // stg = 0xd9200883, ldg = 0xd96000c5, stzg = 0xd960096a, stz2g = 0xd9e009ac,
+  // irg = 0x9ac21020 (op 4 of the 0x9ac0 family).
+  if ((w & 0xff000000u) == 0xd9000000u) return 0xd503201fu;
+  if ((w & 0xffe00000u) == 0x9ac00000u && ((w >> 10) & 0x3fu) == 4) return 0xd503201fu;
   if (lacks.address_pac) {
     if (w == 0xd65f0bffu || w == 0xd65f0fffu) return 0xd65f03c0u;  // RETAA, RETAB: RET
     const uint32_t branch = w & 0xffdff800u;

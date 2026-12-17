@@ -584,6 +584,20 @@ bool emulate_one(ucontext_t* uc) {
       return true;
     }
   }
+  // The MTE instructions (FEAT_MTE): the guest's memory carries no tags here, and a host
+  // without MTE would die of them (SIGILL) instead of doing them. The tags are the
+  // guest's own (like its address keys, which are off as well), so the instructions that
+  // read or write them are no-ops. Their encodings come from the compiler:
+  // stg x3,[x4] = 0xd9200883, ldg x5,[x6] = 0xd96000c5, stzg = 0xd960096a, stz2g = 0xd9e009ac.
+  if ((insn & 0xff000000u) == 0xd9000000u) {
+    m.pc += 4;
+    return true;
+  }
+  // IRG (insert a random tag): irg x0,x1,x2 = 0x9ac21020, op 4 of the 0x9ac0 family.
+  if ((insn & 0xffe00000u) == 0x9ac00000u && ((insn >> 10) & 0x3fu) == 4) {
+    m.pc += 4;
+    return true;
+  }
   // PACGA where fwprep found the host's cores to disagree on it: UDF #(1<<15 | m<<10 | n<<5 | d), in
   // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
   if ((insn & 0xffff8000u) == 0x8000u && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)

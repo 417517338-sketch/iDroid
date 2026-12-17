@@ -1303,7 +1303,11 @@ static void dump_disk_dyld(uint64_t pc) {
         logf("ikernel:     section %s,%s at %#llx+%#llx (file %#llx)", sg, sn,
              (unsigned long long)(addr + slide), (unsigned long long)ssize,
              (unsigned long long)soff);
-        if (!memcmp(sn, "__allocator", 12)) dump_allocator_chain(addr + slide, ssize);
+        if (!memcmp(sn, "__allocator", 12)) {
+          // The pool the dyld on the disk hands memory out of: the chain of metadata in
+          // front of every block says how much of it is used.
+          dump_allocator_chain(addr + slide, ssize);
+        }
       }
       // The bytes of the segment as they are in memory now: what the guest found there.
       if (filesize && filesize < (16u << 20)) {

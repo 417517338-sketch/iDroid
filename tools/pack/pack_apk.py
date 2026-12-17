@@ -35,14 +35,20 @@ def find_current_version(manifest):
     return -1, ""
 
 
-def find_version_code(manifest, code):
+def find_version_code(manifest, code=-1):
     """Where the version code stands: a typed value (a number) in the manifest.
 
     The value is a four byte number behind the four bytes that say what it is, so the
-    number itself is four bytes further on.
+    number itself is four bytes further on. The version code is the first such number in
+    the manifest (the ones after it are the SDK versions), so it is found without knowing
+    what it is now.
     """
-    at = manifest.find(b"\x08\x00\x00\x10" + struct.pack("<i", code))
-    return -1 if at < 0 else at + 4
+    at = manifest.find(b"\x08\x00\x00\x10")
+    if at < 0:
+        return -1
+    if code >= 0 and struct.unpack_from("<i", manifest, at + 4)[0] != code:
+        return -1
+    return at + 4
 
 
 def build(base, kernel, name, code, out):
@@ -56,7 +62,7 @@ def build(base, kernel, name, code, out):
     if len(new) != len(old):
         raise SystemExit("the version name must be as long as the one it replaces")
     manifest = manifest[:at] + new + manifest[at + len(old):]
-    cat = find_version_code(manifest, 212)
+    cat = find_version_code(manifest)
     if cat < 0:
         raise SystemExit("the version code in the package is not the one this script knows")
     manifest = manifest[:cat] + struct.pack("<i", code) + manifest[cat + 4:]
