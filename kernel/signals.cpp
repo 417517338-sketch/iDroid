@@ -1545,6 +1545,8 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
   log_guest_context(m.pc, reinterpret_cast<const uint64_t*>(m.regs));
+  // What the guest was doing when it died: the call it made last.
+  logf("ikernel: the guest's last call: %s", trap::bsd_last_call_name());
   log_call_before(m.regs[30]);
   // Only what this file can do by itself: a signal handler that calls into another
   // translation unit may call it on a stack the handler has already disturbed, and then
