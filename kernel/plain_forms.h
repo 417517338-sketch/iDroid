@@ -21,11 +21,28 @@ struct Lacks {
 inline uint32_t plain_form(uint32_t w, Lacks lacks) {
   if (lacks.arm64e_v87) {
     // The A20 Pro's binaries (iOS 27 and later) have instructions of arm64e-v8.7 that no
-    // processor runs yet: the new return, in two encodings, and the M and Z variants of the
-    // pointer authentication family. The guest's keys are off, so what the return authenticates
-    // is authenticated already: it is a branch to x30. The authentication family leaves its
-    // register alone, like the rest of that family.
-    if ((w & 0xfff00000u) == 0x55200000u || (w & 0xfff00000u) == 0xf3a00000u) return 0xd65f03c0u;
+    // processor runs yet: the new branch, in two encodings, and the M and Z variants of the
+    // pointer authentication family. The authentication family leaves its register alone,
+    // like the rest of that family.
+    //
+    // The two encodings (0x5520 and 0xf3a0) are BRANCHES, not returns: the distance to
+    // their target is in bits 15:5, in words, backwards, and every one of them in the dyld
+    // on the disk lands on the prologue of another function (399 of 399 and 1595 of 1597;
+    // the two that do not land in code at all are bytes in a string that happen to look
+    // like an instruction). The compiler says the same: its own assembler takes
+    // "autibsppc <label>" for the 0xf3a0 encoding, and a label is a place, not a
+    // register.
+    //
+    // Writing them as "ret" turned every tail call of the guest into a return, and the
+    // dyld's allocator lost the metadata of its blocks (the constructor of a new piece of
+    // metadata was never called), so every allocation handed out the same memory again.
+    //
+    // The plain form is therefore an ordinary B to the same place: the guest's keys are
+    // off, so what the branch authenticates is authenticated already.
+    if ((w & 0xfff00000u) == 0x55200000u || (w & 0xfff00000u) == 0xf3a00000u) {
+      const uint32_t back = (w >> 5) & 0x7ff;             // the distance, in words
+      return 0x14000000u | ((0u - back) & 0x03ffffffu);  // B to the same place
+    }
     const uint32_t pac = w & 0xffffe000u;
     if (pac >= 0xdac18000u && pac <= 0xdac1f000u) return 0xd503201fu;
     // The add with a shift, in the encoding of the slice: the opcode is the shift plus eight.
@@ -95,6 +112,7 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
 // Whether w may be what plain_form made of something.
 inline bool is_plain(uint32_t w) {
   return w == 0xd65f03c0u || w == 0xd503201fu || (w & 0xffdffc1fu) == 0xd61f0000u ||
+         (w & 0xfc000000u) == 0x14000000u ||   // B: the plain form of the new branch
          (w & 0xffc00000u) == 0xf9400000u || (w & 0xffe00000u) == 0xf8400000u ||
          (w & 0x3ffffc00u) == 0x08dffc00u || (w & 0xffffffe0u) == 0xd53be040u ||
          (w & 0xffe00000u) == 0x8b000000u || (w & 0xffe00000u) == 0x0b000000u ||

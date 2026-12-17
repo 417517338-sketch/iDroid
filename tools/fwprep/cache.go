@@ -417,6 +417,7 @@ const (
 	newRetA        = 0x55200000 // the arm64e-v8.7 return, two groups of encodings
 	newRetB        = 0xF3A00000
 	insnBr         = 0xD61F0000 // BLR: | 1<<21
+	insnB          = 0x14000000 // B: the plain form of the arm64e-v8.7 branch
 	authBranchMask = 0xFFDFF800
 	authBranchReg  = 0xD71F0800 // BRAA/BRAB/BLRAA/BLRAB Xn, Xm
 	authBranchZero = 0xD61F0800 // BRAAZ/BRABZ/BLRAAZ/BLRABZ Xn (Rm = 31)
@@ -505,7 +506,14 @@ func softPacga(w uint32) uint32 {
 func plainPauth(w uint32) uint32 {
 	switch {
 	case w&newRetMask == newRetA, w&newRetMask == newRetB:
-		return insnRet // the arm64e-v8.7 return: a branch to x30
+		// The arm64e-v8.7 branch, in two encodings: the distance to its target is in
+		// bits 15:5, in words, backwards. It is a branch, not a return: in the dyld on
+		// the disk every one of them lands on the prologue of another function (1994
+		// of 1996; the two that do not are bytes in a string that look like an
+		// instruction). Writing them as "ret" turned every tail call of the guest into
+		// a return, and the dyld's allocator lost the metadata of its blocks.
+		back := (w >> 5) & 0x7FF
+		return insnB | ((0 - back) & 0x03FFFFFF) // B to the same place
 	case w&pacAutMMask >= pacAutMLow && w&pacAutMMask < pacAutMHigh:
 		return insnNop // PACMGA, AUTMGA, PACM, AUTM: the guest's keys are off
 	case w&newSubMask == newSub64 || w&newSubMask == newSub32:
