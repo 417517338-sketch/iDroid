@@ -1162,14 +1162,14 @@ static void log_guest_context(uint64_t pc, const uint64_t* regs) {
   if (pc && read_guest(pc, insns, sizeof insns))
     logf("  insns @%#llx: %08x %08x %08x %08x %08x %08x %08x %08x", (unsigned long long)pc,
          insns[0], insns[1], insns[2], insns[3], insns[4], insns[5], insns[6], insns[7]);
-  uint32_t before_insns[16], after_insns[16];
-  if (pc >= 64 && read_guest(pc - 64, before_insns, sizeof before_insns)) {
-    logf("  insns before @%#llx:", (unsigned long long)(pc - 64));
-    for (uint32_t i = 0; i < 16; ++i) logf("    %08x", before_insns[i]);
+  uint32_t before_insns[32], after_insns[32];
+  if (pc >= 128 && read_guest(pc - 128, before_insns, sizeof before_insns)) {
+    logf("  insns before @%#llx:", (unsigned long long)(pc - 128));
+    for (uint32_t i = 0; i < 32; ++i) logf("    %08x", before_insns[i]);
   }
   if (read_guest(pc + 32, after_insns, sizeof after_insns)) {
-    logf("  insns after @#llx:", (unsigned long long)(pc + 32));
-    for (uint32_t i = 0; i < 16; ++i) logf("    %08x", after_insns[i]);
+    logf("  insns after @%#llx:", (unsigned long long)(pc + 32));
+    for (uint32_t i = 0; i < 32; ++i) logf("    %08x", after_insns[i]);
   }
   // The global the fault was about: the instruction that loaded the pointer says where the
   // global itself is (a load from a base register with an immediate offset), and the words
