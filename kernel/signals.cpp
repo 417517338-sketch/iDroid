@@ -1577,6 +1577,16 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
 
 // Apple implementation-defined system registers some cache code touches; emulated
 // here because the host CPU has none of them.
+//
+// The guest writes one of them and reads it back to see whether it took (the dyld does
+// that with the register the TBI state lives in, and it repeats its whole start-up until
+// the two agree). So what is written has to be kept: a register that always reads zero
+// makes that check fail for ever, and the guest never gets past its own start.
+namespace {
+// The values written into the emulated registers, by their number.
+std::atomic<uint64_t> g_sysreg[16];
+}  // namespace
+
 bool emulate_sysreg(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
   uint32_t insn;
@@ -1587,17 +1597,38 @@ bool emulate_sysreg(ucontext_t* uc) {
   uint32_t rt = insn & 31;
   uint64_t value = 0;
   switch (reg) {
-    case 0xF78D:  // S3_6_C15_C1_5: SPRR/TPRO permission (JIT write protect): no-op
+    case 0xF78D:  // S3_6_C15_C1_5: SPRR/TPRO permission (JIT write protect)
+      value = g_sysreg[0].load(std::memory_order_relaxed);
+      break;
     case 0xDE85:  // S3_3_C13_C0_5: TPIDR2_EL0 (SME) when the host lacks it
+      value = g_sysreg[1].load(std::memory_order_relaxed);
       break;
     case 0xE7D6:  // S3_4_C15_C10_6: ACNTPCT_EL0
     case 0xE7D5:  // S3_4_C15_C10_5
       value = commpage::absolute_time() - *reinterpret_cast<const uint64_t*>(vm::kCommpage + 0x88);
       break;
     default:
+      // The pointer authentication registers (S3_3_C4_C0_2 to _7) are the ones the host
+      // has not got; the guest reads them to see what state the keys are in.
+      if (reg >= 0x9400 && reg <= 0x9405) {
+        value = g_sysreg[2 + (reg - 0x9400)].load(std::memory_order_relaxed);
+        break;
+      }
       return false;
   }
-  if (read && rt != 31) m.regs[rt] = value;
+  if (read) {
+    if (rt != 31) m.regs[rt] = value;
+  } else {
+    // What was written is kept: the guest writes one of these and reads it back.
+    switch (reg) {
+      case 0xF78D: g_sysreg[0].store(m.regs[rt], std::memory_order_relaxed); break;
+      case 0xDE85: g_sysreg[1].store(m.regs[rt], std::memory_order_relaxed); break;
+      default:
+        if (reg >= 0x9400 && reg <= 0x9405)
+          g_sysreg[2 + (reg - 0x9400)].store(m.regs[rt], std::memory_order_relaxed);
+        break;
+    }
+  }
   m.pc += 4;
   return true;
 }

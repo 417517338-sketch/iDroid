@@ -51,7 +51,7 @@ def find_version_code(manifest, code=-1):
     return at + 4
 
 
-def build(base, kernel, name, code, out):
+def build(base, kernel, name, code, out, extra_libs=None):
     zin = zipfile.ZipFile(base)
     manifest = zin.read("AndroidManifest.xml")
     at, old_name = find_current_version(manifest)
@@ -67,14 +67,22 @@ def build(base, kernel, name, code, out):
         raise SystemExit("the version code in the package is not the one this script knows")
     manifest = manifest[:cat] + struct.pack("<i", code) + manifest[cat + 4:]
     kernel_data = open(kernel, "rb").read()
+    # Other libraries the build changed (the firmware preparation, for one): the name in
+    # the package and the file that replaces it.
+    replace = {"lib/arm64-v8a/libikernel.so": kernel_data}
+    for spec in extra_libs or []:
+        if "=" not in spec:
+            raise SystemExit("--lib wants NAME=PATH")
+        lib_name, path = spec.split("=", 1)
+        replace["lib/arm64-v8a/" + lib_name] = open(path, "rb").read()
 
     tmp = out + ".unsigned"
     with zipfile.ZipFile(tmp, "w") as zout:
         for info in zin.infolist():
             if info.filename == "AndroidManifest.xml":
                 data = manifest
-            elif info.filename == "lib/arm64-v8a/libikernel.so":
-                data = kernel_data
+            elif info.filename in replace:
+                data = replace[info.filename]
             else:
                 data = zin.read(info.filename)
             out_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
@@ -105,6 +113,8 @@ def main():
     ap.add_argument("--ks-pass", default="android")
     ap.add_argument("--out", required=True)
     ap.add_argument("--build-tools", default=os.environ.get("BUILD_TOOLS", ""))
+    ap.add_argument("--lib", action="append",
+                    help="another library to put in: NAME=PATH (NAME is the file name in lib/arm64-v8a)")
     args = ap.parse_args()
 
     bt = args.build_tools
@@ -112,7 +122,7 @@ def main():
         raise SystemExit("--build-tools is needed")
     zipalign = os.path.join(bt, "zipalign")
     apksigner = os.path.join(bt, "apksigner")
-    tmp = build(args.base, args.kernel, args.name, args.code, args.out)
+    tmp = build(args.base, args.kernel, args.name, args.code, args.out, args.lib)
     aligned = args.out + ".aligned"
     subprocess.run([zipalign, "-f", "4", tmp, aligned], check=True)
     subprocess.run([apksigner, "sign", "--ks", args.ks, "--ks-pass", "pass:" + args.ks_pass,

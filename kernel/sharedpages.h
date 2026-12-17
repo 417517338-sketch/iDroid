@@ -32,6 +32,13 @@ namespace idroid::shared_pages {
 
 inline constexpr uint64_t kContPage = 0xC098FFFF0000ull;
 
+// The family of pages XNU maps for the kernel's own state: the timebase page, the
+// continuous time page and the ones the TBI state and the kdebug flags live in. They sit
+// 212 TB up, where the host cannot map anything, so a read of them is answered where it
+// faults.
+inline constexpr uint64_t kSharedLo = 0xC088FFFEF000ull;
+inline constexpr uint64_t kSharedHi = 0xC108FFFF1000ull;
+
 // Maps the page if it is not there or not what the guest needs, and says what was there.
 // Call once, after vm::reserve_all().
 void install();

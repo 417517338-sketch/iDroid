@@ -8,6 +8,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -68,7 +69,10 @@ bool peek(uint64_t addr, void* buf, size_t n) {
 }
 
 bool emulate_clock_read(ucontext_t* uc, uint64_t fault_addr) {
-  if (fault_addr < kContPage - kPage || fault_addr >= kContPage + kPage) return false;
+  // The pages XNU maps for the kernel's own state: the timebase, the continuous time and
+  // the rest of the family. They are 212 TB up, where the host cannot map anything, and
+  // the guest reads them before it does anything else.
+  if (fault_addr < kSharedLo || fault_addr >= kSharedHi) return false;
   auto& m = uc->uc_mcontext;
   uint32_t insn = 0;
   if (!vm::range_in_guest(m.pc, 4)) return false;
@@ -81,6 +85,13 @@ bool emulate_clock_read(ucontext_t* uc, uint64_t fault_addr) {
   const unsigned rd = insn & 31;
   if (rd != 31) m.regs[rd] = 0;   // the flags say the timebase is in memory, and it is zero
   m.pc += 4;
+  static std::atomic<uint32_t> seen{0};
+  const uint32_t n = seen.fetch_add(1, std::memory_order_relaxed);
+  if (n < 24)
+    logf("ikernel: the guest read %#llx of the kernel's own pages (page %#llx), and it is zero: "
+         "%u so far",
+         (unsigned long long)fault_addr, (unsigned long long)(fault_addr & ~0xfffull),
+         (unsigned long long)n);
   return true;
 }
 
