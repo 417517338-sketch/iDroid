@@ -771,51 +771,13 @@ void prepare_cache_dyld_image_info() {
 
   g_all_image_info = info_addr;
 
-  // The field the dyld follows at +0x48. What it wants there is the copy of the table it
-  // makes for itself: the dyld allocates a block, fills it in, and the block says at its
-  // +0x20 which table it is the copy of (that is what the dyld reads at +0x20 of what is
-  // at +0x48). The block is the first one the allocator hands out, so its address is the
-  // pool's own address plus the metadata in front of it (16 bytes).
-  //
-  // The dyld does not write the field itself: nothing in its text writes the table's
-  // +0x48, so it has to be written before the dyld starts. The copy is the block the
-  // dyld is about to make, and the dyld fills it in before it reads the field, so the
-  // address can be put in now.
-  {
-    uint64_t pool_addr = 0, pool_size = 0;
-    for (uint32_t at = 0, k = 0; k < head[4] && at + 8 <= sizeofcmds; ++k) {
-      uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
-      if (len < 8 || len > sizeofcmds - at) break;
-      if (cmd == 0x19 && len >= 72) {  // LC_SEGMENT_64
-        const uint8_t* seg = cmds + at;
-        char sname[17] = {0};
-        memcpy(sname, seg + 8, 16);
-        if (strncmp(sname, "__TPRO_CONST", 16) == 0) {
-          uint32_t nsects = rd<uint32_t>(seg + 64);
-          if (nsects <= (len - 72) / 80) {
-            for (uint32_t i = 0; i < nsects; ++i) {
-              const uint8_t* s = seg + 72 + i * 80;
-              if (memcmp(s, "__allocator", 16)) continue;
-              pool_addr = rd<uint64_t>(s + 32);
-              pool_size = rd<uint64_t>(s + 40);
-            }
-          }
-        }
-      }
-      at += len;
-    }
-    if (pool_addr) {
-      const uint64_t copy = pool_addr + 16;  // the first block: metadata (16) then the data
-      if (trap::copy_out(info_addr + 0x48, &copy, 8)) {
-        logf("ikernel: the image table: its field at +0x48 now points at %#llx, the first "
-             "block of the pool at %#llx", (unsigned long long)copy, (unsigned long long)pool_addr);
-      } else {
-        logf("ikernel: the image table: its field at +0x48 cannot be written");
-      }
-    } else {
-      logf("ikernel: the dyld has no allocator section: the field at +0x48 is left alone");
-    }
-  }
+  // The field at +0x48 is not written from here. It is where the dyld on the disk
+  // stashes the pointer to the state it hands over when it jumps into the cache
+  // (dyld's prepareInCacheDyldAllImageInfos: "coreSymbolicationShmPage is not used by
+  // anything any more, so use it to temporarily smuggle a pointer to the old all image
+  // info during transition"), and the dyld in the cache reads it back
+  // (completeAllImageInfoTransition). It is the dyld on the disk that has to write it,
+  // with a pointer to its own state, so the kernel does not touch it.
 
   // The copy on the disk: on a device it is the one that fills the table in and copies it
   // over, and its own table is what the dyld in the cache starts from.
@@ -1317,7 +1279,7 @@ uint64_t cache_dyld_entry() { return g_cache_ready ? g_cache.dyld_entry : 0; }
 // they never fired and the dyld looked as if it had not got that far. The offsets above
 // are measured on this dyld, and they are the first instruction of a function.
 // The entry is the address the cache's header gives.
-void watch_dyld_path() {
+void watch_dyld_path(uint64_t disk_entry) {
   static bool watched = false;
   if (watched || !g_cache.dyld_mh) return;
   watched = true;
@@ -1328,13 +1290,16 @@ void watch_dyld_path() {
       {g_cache.dyld_mh + 0x56458, "the cache's image list is walked"},
       {g_cache.dyld_mh + 0xe760, "the process snapshot is made"},
       {g_cache.dyld_mh + 0x457c, "the dyld's own copy of the image table is made"},
+      // The copy of the dyld on the disk starts first on a device; it is watched as well,
+      // so that the log says how far it got.
+      {disk_entry, "the dyld on the disk starts"},
       // The vector of 24 byte elements that the dyld keeps its image table in: the field
       // at +0x18 is its capacity, and it is the one that is not a capacity (the dyld then
       // does not allocate, and writes through a null pointer). Watched where the dyld
       // has made the vector and where it pushes into it, so that the moment it goes
       // wrong is in the log: at the first place the capacity is read, and at the place
       // where the vector is pushed into.
-      {g_cache.dyld_mh + 0xb8f8, "the vector of the dyld's image table is pushed into",
+      {g_cache.dyld_mh + 0x4b8f8, "the vector of the dyld's image table is pushed into",
        0, 0x18},
   };
   for (const Point& p : points) {
