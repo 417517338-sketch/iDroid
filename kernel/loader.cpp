@@ -1321,17 +1321,25 @@ void watch_dyld_path() {
   static bool watched = false;
   if (watched || !g_cache.dyld_mh) return;
   watched = true;
-  struct Point { uint64_t addr; const char* what; };
+  struct Point { uint64_t addr; const char* what; int reg = -1; int64_t off = 0; };
   const Point points[] = {
       {g_cache.dyld_entry, "the entry dyld starts at"},
       {g_cache.dyld_mh + 0x46b10, "the dyld's image table is touched"},
       {g_cache.dyld_mh + 0x56458, "the cache's image list is walked"},
       {g_cache.dyld_mh + 0xe760, "the process snapshot is made"},
       {g_cache.dyld_mh + 0x457c, "the dyld's own copy of the image table is made"},
+      // The vector of 24 byte elements that the dyld keeps its image table in: the field
+      // at +0x18 is its capacity, and it is the one that is not a capacity (the dyld then
+      // does not allocate, and writes through a null pointer). Watched where the dyld
+      // has made the vector and where it pushes into it, so that the moment it goes
+      // wrong is in the log: at the first place the capacity is read, and at the place
+      // where the vector is pushed into.
+      {g_cache.dyld_mh + 0xb8f8, "the vector of the dyld's image table is pushed into",
+       0, 0x18},
   };
   for (const Point& p : points) {
     if (!p.addr) continue;
-    probe_add(p.addr, 1);
+    probe_add(p.addr, 1, p.reg, p.off);
     logf("ikernel: dyld's path: %s at %#llx", p.what, (unsigned long long)p.addr);
   }
   probes_arm();
