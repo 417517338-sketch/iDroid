@@ -37,6 +37,7 @@
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
+#include "sharedpages.h"
 #include "memobj.h"
 #include "path.h"
 #include "proc.h"
@@ -1658,6 +1659,18 @@ extern "C" ThreadHost* idroid_thread_host_for_enter() {
 }
 
 extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
+  // The first calls of the guest through the fast path are written down: the place they
+  // were made at and which call it was. A guest that never gets here never reaches the
+  // kernel, and that is worth knowing.
+  {
+    static std::atomic<uint32_t> seen{0};
+    const uint32_t n = seen.fetch_add(1, std::memory_order_relaxed);
+    if (n < 64) {
+      const auto& m = uc->uc_mcontext;
+      logf("ikernel: the guest's fast call %u: x16 %llu, back to %#llx", n,
+           (unsigned long long)m.regs[16], (unsigned long long)m.pc);
+    }
+  }
   call_enter(th, uc);
   trap::dispatch(uc);
   call_leave(th, uc);
@@ -1789,6 +1802,13 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       crash_report(sig, si, uc, old_probe_break(uc)
                                        ? "a break left in the guest's file by an earlier build"
                                        : "breakpoint (brk)");
+      break;
+    case SIGSEGV:
+      // The page XNU maps for the continuous time is 212 TB up: the host cannot map
+      // anything that high ("Out of memory"), and the guest reads that page before it
+      // does anything else. The read is answered here.
+      if (shared_pages::emulate_clock_read(uc, reinterpret_cast<uint64_t>(si->si_addr))) return;
+      crash_report(sig, si, uc, "fault");
       break;
     default:
       crash_report(sig, si, uc, "fault");

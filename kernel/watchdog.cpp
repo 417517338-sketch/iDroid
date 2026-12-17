@@ -25,6 +25,7 @@
 #include <pthread.h>
 
 #include "log.h"
+#include "sampler.h"
 #include "signals.h"
 #include "trap.h"
 
@@ -137,6 +138,8 @@ static void* watch(void*) {
       dumped = true;
       dump_disk_dyld();
     }
+    // Where the guest was: the sampler counted the places it was at.
+    sampler::report();
   }
   return nullptr;
 }

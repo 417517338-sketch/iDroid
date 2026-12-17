@@ -31,6 +31,7 @@
 #include <string_view>
 
 #include "commpage.h"
+#include "sampler.h"
 #include "darwin.h"
 #include "ipc.h"
 #include "kevent.h"
@@ -513,6 +514,13 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   // the kernel for the clock itself before anything else, which is one page it has to
   // read that we do not have to give it.
   r.x[3] = commpage::absolute_time();
+  // Watch where the guest is: a timer of our own interrupts this thread and counts the
+  // places the guest was at. A guest that spins in one place shows it there.
+  static bool sampled = false;
+  if (!sampled) {
+    sampled = true;
+    sampler::start(gettid());
+  }
   idroid_enter_guest_regs(&r.x[0]);
 }
 

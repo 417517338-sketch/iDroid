@@ -415,6 +415,22 @@ func markMigrated(root, v string) error {
 	})
 }
 
+// formatted: whether the image is a volume the firmware's own newfs_apfs made. The
+// magic it leaves is four bytes at offset 32; an image that was only made (the file is
+// there before the format runs) does not have it.
+func formatted(image string) bool {
+	g, err := os.Open(image)
+	if err != nil {
+		return false
+	}
+	defer g.Close()
+	magic := make([]byte, 4)
+	if _, err := g.ReadAt(magic, 32); err != nil {
+		return false
+	}
+	return string(magic) == "NXSB"
+}
+
 // makeDisk makes the disk. IOKit publishes the phone's storage (disk0, its APFS container
 // disk0s1 and the volumes), and devfs has its nodes; what disk0s1 holds is the image
 // disks/disk0s1 beside the root. Restore formats the container: here the firmware's own
@@ -425,7 +441,13 @@ func makeDisk(root, ikernel string) error {
 	disks := filepath.Join(filepath.Dir(root), "disks")
 	image := filepath.Join(disks, "disk0s1")
 	if info, err := os.Stat(image); err == nil && info.Size() > 0 {
-		return nil
+		// The image is kept only when it really is a volume: the file is made before the
+		// format runs, so a run that was cancelled (or that died) leaves it behind, and
+		// the next run would keep that empty file and never format the disk at all.
+		if formatted(image) {
+			return nil
+		}
+		os.Remove(image)
 	}
 	if err := os.MkdirAll(disks, 0o755); err != nil {
 		return err
@@ -451,12 +473,7 @@ func makeDisk(root, ikernel string) error {
 	cmd.Dir = filepath.Dir(root)
 	out, err := cmd.CombinedOutput()
 	os.RemoveAll(scratch)
-	magic := make([]byte, 4)
-	if g, e := os.Open(image); e == nil {
-		g.ReadAt(magic, 32)
-		g.Close()
-	}
-	if string(magic) != "NXSB" {
+	if !formatted(image) {
 		os.Remove(image)
 		// The kernel's fatal line first: the app shows the first line of the error,
 		// and that is where the reason is.

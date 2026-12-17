@@ -23,6 +23,8 @@
 // instructions that make it are 0xb2704ff3 (mov x19, #0xfffff0000) and 0xf2981313
 // (movk x19, #0xc098).
 #pragma once
+#include <ucontext.h>
+
 #include <cstddef>
 #include <cstdint>
 
@@ -36,5 +38,10 @@ void install();
 
 // Whether the address can be read, without faulting.
 bool peek(uint64_t addr, void* buf, size_t n);
+
+// Answers the guest's read of that page when the host cannot map anything that high: the
+// read gives zero, so the flags say the timebase is in memory and it does not move, and
+// the guest's two reads agree at once. True when the read was answered.
+bool emulate_clock_read(ucontext_t* uc, uint64_t fault_addr);
 
 }  // namespace idroid::shared_pages

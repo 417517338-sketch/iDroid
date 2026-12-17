@@ -67,6 +67,23 @@ bool peek(uint64_t addr, void* buf, size_t n) {
   return got == static_cast<ssize_t>(n);
 }
 
+bool emulate_clock_read(ucontext_t* uc, uint64_t fault_addr) {
+  if (fault_addr < kContPage - kPage || fault_addr >= kContPage + kPage) return false;
+  auto& m = uc->uc_mcontext;
+  uint32_t insn = 0;
+  if (!vm::range_in_guest(m.pc, 4)) return false;
+  memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
+  // The guest reads the page with a load: LDR or LDUR, 64 or 32 bits, or a byte.
+  const uint32_t op = insn & 0xffc00000u;
+  const bool is_load = op == 0xf9400000u || op == 0xb9400000u || op == 0x39400000u ||
+                       op == 0xf8400000u || op == 0xb8400000u || op == 0x385f0000u;
+  if (!is_load) return false;
+  const unsigned rd = insn & 31;
+  if (rd != 31) m.regs[rd] = 0;   // the flags say the timebase is in memory, and it is zero
+  m.pc += 4;
+  return true;
+}
+
 void install() {
   // The commpage: the guest's libsystem reads the absolute time there, at the commpage
   // plus 0x88 (the word) and plus 0x90 (the byte that says where the clock comes from:
