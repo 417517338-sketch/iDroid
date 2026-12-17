@@ -376,6 +376,22 @@ void forget_all() {
   g_ranges.count = 0;
 }
 
+// The families of the slice that are known: an instruction in one of them that nothing
+// else here does is one the guest reached and nobody implemented.
+static bool slice_family(uint32_t insn) {
+  switch (insn & 0xffe00000u) {
+    case 0x9ac00000u: case 0x1ac00000u: case 0x11c00000u: case 0x91c00000u:
+    case 0x9a000000u: case 0x1a000000u: case 0xda000000u: case 0x5a000000u:
+    case 0x9b600000u: case 0x1b600000u:
+      return true;
+    default:
+      break;
+  }
+  if ((insn & 0xfff00000u) == 0x55200000u || (insn & 0xfff00000u) == 0xf3a00000u) return true;
+  const uint32_t pac = insn & 0xffffe000u;
+  return pac >= 0xdac18000u && pac <= 0xdac1f000u;
+}
+
 bool emulate_one(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
   uint32_t insn;
@@ -583,6 +599,16 @@ bool emulate_one(ucontext_t* uc) {
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
   if (g_address_pac && address_pac(m, insn)) return true;
+  // An instruction of the slice that nothing here knows: it is written down and stepped
+  // over. The host would try to execute the encoding and die of it, and a fault there says
+  // nothing about what the guest meant; here the guest goes on and the log says which
+  // encoding was reached, so the next round knows what to implement.
+  if (slice_family(insn)) {
+    logf("ikernel: an instruction of the slice that is not implemented: %08x at %#llx",
+          insn, (unsigned long long)m.pc);
+    m.pc += 4;
+    return true;
+  }
   return rewritten_meanwhile(m.pc);
 }
 
