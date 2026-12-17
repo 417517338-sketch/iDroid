@@ -431,7 +431,13 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     on_exit(127 << 8);
     _exit(127);
   }
-  loader::prepare_cache_dyld_image_info();
+  // The dyld on the disk is mapped once: the kernel looks at the table of its image and
+  // the guest runs that very copy. (It was mapped twice, once to look at and once to
+  // run, so the table the kernel wrote out was the one of a copy that never ran.)
+  loader::Image dyld;
+  const int dyld_errno = loader::map_dylinker("/usr/lib/dyld", &dyld);
+  const bool disk_dyld = dyld_errno == 0;
+  loader::prepare_cache_dyld_image_info(disk_dyld ? dyld : loader::Image());
   // The Sandbox policy puts a program into a sandbox as it is entered when its signature
   // names a profile, or when it is an app (those run in containers; see may_fork). "temporary-sandbox"
   // is the profile of daemons that have none of their own yet: it restricts nothing, and
@@ -463,7 +469,6 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
   uint64_t lo, hi;
   uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
-  loader::Image dyld;
   // On a device the dyld on the disk starts first: it fixes itself up, makes the table of
   // images, stashes a pointer to its own state in the table of the copy in the cache
   // (dyld's prepareInCacheDyldAllImageInfos) and then jumps into the copy in the cache
@@ -475,9 +480,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   // cache with the shared region (which the kernel answers with the cache's base) and
   // reads the entry of the copy in the cache out of the cache's header.
   uint64_t dyld_entry = loader::cache_dyld_entry();
-  if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) {
-    if (!dyld_entry) fatal("cannot load dyld: errno %d", e);
-    logf("ikernel: cannot map the dyld on the disk: errno %d; the copy in the cache is started", e);
+  if (!disk_dyld) {
+    if (!dyld_entry) fatal("cannot load dyld: errno %d", dyld_errno);
+    logf("ikernel: cannot map the dyld on the disk: errno %d; the copy in the cache is started",
+         dyld_errno);
   } else {
     dyld_entry = dyld.entry;
   }

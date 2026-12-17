@@ -37,6 +37,14 @@ static uint64_t g_all_image_info = 0;
 SharedCache g_cache;
 uint32_t g_platform = 2;  // PLATFORM_IOS by default; updated from LC_BUILD_VERSION
 
+// The dyld on the disk: the copy that runs first on a device. Where it is mapped, how big
+// it is and where its file is: the crash report writes it out, because a crash in it is
+// about the data it found in itself.
+uint64_t g_disk_dyld_base = 0;
+uint64_t g_disk_dyld_size = 0;
+uint64_t g_disk_dyld_mh = 0;
+char g_disk_dyld_path[256] = {0};
+
 // Every mapping of the cache's files, and which file it is. The cache's image list gives
 // the offset of each image's path in its file, and the path's text is only readable once
 // the file's own mapping is known: the files are separate, and the main one's header
@@ -729,7 +737,7 @@ static void write_guest_file(const char* name, uint64_t addr, uint64_t size) {
 //
 // Both tables are written out as well, so that what the dyld sees can be compared with
 // what it should be.
-void prepare_cache_dyld_image_info() {
+void prepare_cache_dyld_image_info(const Image& onDisk) {
   const uint64_t mh = g_cache.dyld_mh;
   if (!mh) return;
   logf("ikernel: the image table: the dyld at %#llx, %u images at offset %#x of the cache",
@@ -780,12 +788,8 @@ void prepare_cache_dyld_image_info() {
   // with a pointer to its own state, so the kernel does not touch it.
 
   // The copy on the disk: on a device it is the one that fills the table in and copies it
-  // over, and its own table is what the dyld in the cache starts from.
-  Image onDisk;
-  if (int e = map_dylinker("/usr/lib/dyld", &onDisk)) {
-    logf("ikernel: cannot map the dyld on the disk: errno %d", e);
-    return;
-  }
+  // over, and its own table is what the dyld in the cache starts from. It is the copy the
+  // guest runs, so what is written out here is what the guest works with.
   const uint64_t disk_addr = onDisk.all_image_info_addr;
   const uint64_t disk_size = onDisk.all_image_info_size;
   logf("ikernel: the image table: the one on the disk at %#llx (%llu bytes), the one in the "
@@ -1151,6 +1155,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       if (lo + cand >= kMainStackTop || hi + cand <= kMainStackGuard) slide = cand;
     }
   }
+  uint64_t image_total = 0;  // how big the image is (the dyld on the disk)
   if (filetype == 7) {
     uint64_t total = 0;
     for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
@@ -1164,6 +1169,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       off += size;
     }
     uint64_t aligned_total = vm::round_up(total);
+    image_total = total;
     slide = vm::allocate(aligned_total + vm::kPage, 0x104000000ull);
     if (!slide) { close(fd); return 12; }
     dyld_tramp = slide + aligned_total;
@@ -1247,6 +1253,12 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   }
   close(fd);
   if (!mh) return 8;
+  if (filetype == 7) {  // the dyld on the disk: where it is, so that a crash in it can be read
+    g_disk_dyld_base = slide;
+    g_disk_dyld_size = image_total;
+    g_disk_dyld_mh = mh;
+    snprintf(g_disk_dyld_path, sizeof g_disk_dyld_path, "%s", guest_path);
+  }
   out->mh = mh;
   out->entry = entry;
   out->platform = platform;

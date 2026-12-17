@@ -38,6 +38,7 @@
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
+#include "path.h"
 #include "proc.h"
 #include "trap.h"
 #include "vm.h"
@@ -1189,7 +1190,9 @@ static void log_guest_context(uint64_t pc, const uint64_t* regs) {
            (unsigned long long)w[5], (unsigned long long)w[6], (unsigned long long)w[7]);
     }
   }
-  static const int kPointers[] = {8, 9, 10, 11, 26};
+  // The pointers that are worth the words around them: the ones the crash is about
+  // (the vector the guest pushes an image into is in x23, its neighbour in x21).
+  static const int kPointers[] = {8, 9, 10, 11, 21, 23, 26};
   for (int r : kPointers) {
     uint64_t addr = regs[r];
     uint64_t w[16];
@@ -1205,6 +1208,165 @@ static void log_guest_context(uint64_t pc, const uint64_t* regs) {
   }
 }
 
+// The call the guest made before it faulted: the branch is the instruction before the
+// return address, and its target is the code the guest was in.
+static void log_call_before(uint64_t lr) {
+  if (lr < 4) return;
+  uint32_t insn = 0;
+  if (!read_guest(lr - 4, &insn, 4)) return;
+  if ((insn >> 26) != 0x25) return;  // BL
+  int64_t imm = static_cast<int64_t>(insn & 0x03ffffffu);
+  if (insn & 0x02000000u) imm -= 0x04000000;
+  imm <<= 2;
+  const uint64_t target = lr + static_cast<uint64_t>(imm);
+  logf("ikernel: the call before the fault: %08x at %#llx -> %#llx", insn,
+       (unsigned long long)(lr - 4), (unsigned long long)target);
+  uint32_t code[32];
+  if (read_guest(target, code, sizeof code)) {
+    for (int i = 0; i < 32; i += 8)
+      logf("ikernel:   the code at %#llx: %08x %08x %08x %08x %08x %08x %08x %08x",
+           (unsigned long long)(target + i * 4), code[i], code[i + 1], code[i + 2],
+           code[i + 3], code[i + 4], code[i + 5], code[i + 6], code[i + 7]);
+  }
+}
+
+// The dyld on the disk: the copy that runs first on a device. Its file and the bytes of
+// it as they are in memory are written out, so that what the guest found in it can be
+// compared with what the file has in it. A crash in the dyld on the disk is about the
+// data it found in itself: the table of its images, its allocator, and the vector it
+// pushes an image into.
+static void dump_disk_dyld(uint64_t pc) {
+  const uint64_t mh_addr = loader::g_disk_dyld_mh;
+  if (!mh_addr) return;
+  // Only when the fault is in the dyld on the disk: a crash elsewhere in the guest says
+  // nothing about it, and its file and its segments are megabytes.
+  const uint64_t img_base = loader::g_disk_dyld_base, img_size = loader::g_disk_dyld_size;
+  if (!pc || pc < img_base || pc >= img_base + img_size) return;
+  uint32_t mh[8];
+  if (!read_guest(mh_addr, mh, sizeof mh) || mh[0] != 0xfeedfacf) return;
+  static uint8_t cmds[1u << 16];
+  const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
+  if (!read_guest(mh_addr + sizeof mh, cmds, size)) return;
+
+  // The slide: the segment the header is in is the one the header was mapped at.
+  uint64_t slide = 0;
+  for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
+    uint32_t cmd = 0, len = 0;
+    memcpy(&cmd, cmds + at, 4);
+    memcpy(&len, cmds + at + 4, 4);
+    if (len < 8 || len > size - at) break;
+    if (cmd == 0x19 && len >= 72) {
+      uint64_t vmaddr = 0, fileoff = 0;
+      memcpy(&vmaddr, cmds + at + 24, 8);
+      memcpy(&fileoff, cmds + at + 40, 8);
+      if (fileoff == 0) {
+        slide = mh_addr - vmaddr;
+        break;
+      }
+    }
+    at += len;
+  }
+  logf("ikernel: the dyld on the disk: the header at %#llx, the slide at %#llx, %llu bytes, %s",
+       (unsigned long long)mh_addr, (unsigned long long)slide,
+       (unsigned long long)loader::g_disk_dyld_size, loader::g_disk_dyld_path);
+
+  for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
+    uint32_t cmd = 0, len = 0;
+    memcpy(&cmd, cmds + at, 4);
+    memcpy(&len, cmds + at + 4, 4);
+    if (len < 8 || len > size - at) break;
+    if (cmd == 0x19 && len >= 72) {
+      char name[17] = {};
+      uint64_t vmaddr = 0, vmsize = 0, fileoff = 0, filesize = 0;
+      int32_t initprot = 0;
+      memcpy(name, cmds + at + 8, 16);
+      memcpy(&vmaddr, cmds + at + 24, 8);
+      memcpy(&vmsize, cmds + at + 32, 8);
+      memcpy(&fileoff, cmds + at + 40, 8);
+      memcpy(&filesize, cmds + at + 48, 8);
+      memcpy(&initprot, cmds + at + 60, 4);
+      const uint64_t at_addr = vmaddr + slide;
+      logf("ikernel:   segment %s at %#llx+%#llx (file %#llx+%#llx, prot %d)", name,
+           (unsigned long long)at_addr, (unsigned long long)vmsize,
+           (unsigned long long)fileoff, (unsigned long long)filesize, initprot);
+      uint32_t nsects = 0;
+      memcpy(&nsects, cmds + at + 64, 4);
+      for (uint32_t i = 0; i < nsects && 72 + (i + 1) * 80 <= len; ++i) {
+        const uint8_t* s = cmds + at + 72 + i * 80;
+        char sn[17] = {}, sg[17] = {};
+        uint64_t addr = 0, ssize = 0, soff = 0;
+        memcpy(sn, s, 16);
+        memcpy(sg, s + 16, 16);
+        memcpy(&addr, s + 32, 8);
+        memcpy(&ssize, s + 40, 8);
+        memcpy(&soff, s + 48, 8);
+        logf("ikernel:     section %s,%s at %#llx+%#llx (file %#llx)", sg, sn,
+             (unsigned long long)(addr + slide), (unsigned long long)ssize,
+             (unsigned long long)soff);
+        if (!memcmp(sn, "__allocator", 12)) dump_allocator_chain(addr + slide, ssize);
+      }
+      // The bytes of the segment as they are in memory now: what the guest found there.
+      if (filesize && filesize < (16u << 20)) {
+        char file_path[64];
+        snprintf(file_path, sizeof file_path, "dyld-disk-%s.bin", name[2] ? name + 2 : "seg");
+        int fd = open(file_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
+          logf("  cannot write %s: %s", file_path, strerror(errno));
+        } else {
+          static uint8_t buf[1u << 20];
+          uint64_t left = filesize, cur = at_addr;
+          bool bad = false;
+          while (left) {
+            size_t want = left < sizeof buf ? static_cast<size_t>(left) : sizeof buf;
+            if (!read_guest(cur, buf, want)) { bad = true; break; }
+            if (write(fd, buf, want) != static_cast<ssize_t>(want)) { bad = true; break; }
+            cur += want;
+            left -= want;
+          }
+          close(fd);
+          logf("  %s: %llu bytes at %#llx%s", file_path, (unsigned long long)filesize,
+               (unsigned long long)at_addr, bad ? " (incomplete)" : "");
+        }
+      }
+    }
+    at += len;
+  }
+
+  // The file the dyld was mapped from: what the guest found in the dyld on the disk and
+  // what that file has in it are two things, and a crash is often about the difference.
+  {
+    char host[path::kMax], guest[path::kMax];
+    if (path::resolve(loader::g_disk_dyld_path, true, host, guest) == 0) {
+      int fd = open(host, O_RDONLY | O_CLOEXEC);
+      if (fd >= 0) {
+        const off_t end = lseek(fd, 0, SEEK_END);
+        if (end > 0 && end < (32u << 20)) {
+          lseek(fd, 0, SEEK_SET);
+          int out = open("dyld-disk-file.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+          if (out >= 0) {
+            static char buf[1u << 20];
+            off_t left = end;
+            while (left > 0) {
+              size_t want = left < static_cast<off_t>(sizeof buf) ? static_cast<size_t>(left) : sizeof buf;
+              ssize_t got = read(fd, buf, want);
+              if (got <= 0) break;
+              if (write(out, buf, got) != got) break;
+              left -= got;
+            }
+            close(out);
+            logf("ikernel: dyld-disk-file.bin: %lld bytes of %s", (long long)end, host);
+          }
+        } else {
+          logf("ikernel: the dyld on the disk: %s is %lld bytes, too big to write out", host,
+               (long long)end);
+        }
+        close(fd);
+      } else {
+        logf("ikernel: the dyld on the disk: cannot open %s: %s", host, strerror(errno));
+      }
+    }
+  }
+}
 // The image the fault is in, written out: the shared cache's dyld is where the crash is,
 // and its code says which global was never set up. The bytes are better than a guess.
 static void dump_crashing_image(uint64_t pc) {
@@ -1379,12 +1541,14 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
   log_guest_context(m.pc, reinterpret_cast<const uint64_t*>(m.regs));
+  log_call_before(m.regs[30]);
   // Only what this file can do by itself: a signal handler that calls into another
   // translation unit may call it on a stack the handler has already disturbed, and then
   // the report of the crash is lost with the crash. The cache's mappings and the image
   // table are written out where they are made (dump_cache_maps, fill_image_table), not
   // from here.
   dump_crashing_image(m.pc);
+  dump_disk_dyld(m.pc);
   // The instructions the host did in software for the guest: on a processor that lacks
   // them the guest traps instead. Where they are, and what they computed, says whether
   // the guest's own arithmetic is what went wrong.
