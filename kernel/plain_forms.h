@@ -45,19 +45,17 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
                (w & 0x000003e0u) | (w & 31u);
       }
     }
-    // The multiply and add, in the encoding of the slice: the addend's register is
-    // in bits 14:10 and bit 15 says whether the product is subtracted from it; the
-    // other three registers are the plain MADD's: the multiplier in bits 20:16, the
-    // multiplicand in bits 9:5 and the result in bits 4:0. The compiler's own
-    // assembler says so: maddpt x0,x1,x2,x3 is 0x9b620c20 and msubpt x0,x1,x2,x3 is
-    // 0x9b628c20, while the plain madd and msub are 0x9b020c20 and 0x9b220c20.
+    // The multiply and add, in the encoding of the slice. Its fields are the plain MADD's
+    // fields, in the same places: the multiplier in bits 20:16, the addend in bits 15:10
+    // (the low bit of that half is the sign of the addend, which says whether the product
+    // is subtracted from it), the multiplicand in bits 9:5 and the result in bits 4:0.
+    // The compiler's own assembler says so: maddpt x0,x1,x2,x3 is 0x9b620c20 and
+    // msubpt x0,x1,x2,x3 is 0x9b628c20, while the plain madd and msub of the same
+    // registers are 0x9b020c20 and 0x9b028c20: the same fields, and the slice's form
+    // differs only in the two bits above the multiplier.
     if ((w & 0xffe00000u) == 0x9b600000u || (w & 0xffe00000u) == 0x1b600000u) {
-      const uint32_t addend = (w >> 10) & 0x1fu;
-      const bool wide = (w & 0x80000000u) != 0;
-      const bool sub = (w & 0x8000u) != 0;
-      const uint32_t base = wide ? (sub ? 0x9b200000u : 0x9b000000u)
-                                 : (sub ? 0x1b200000u : 0x1b000000u);
-      return base | (addend << 10) | (w & 0x001f0000u) | (w & 0x000003e0u) | (w & 31u);
+      const uint32_t base = (w & 0x80000000u) ? 0x9b000000u : 0x1b000000u;
+      return base | (w & 0x001fffffu);
     }
     // The compare and select, in the encoding of the slice: the opcode says which of the four
     // kinds it is, and the register takes the greater or the smaller of the two, with the flags

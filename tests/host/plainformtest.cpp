@@ -65,8 +65,15 @@ constexpr Case kArm64eV87[] = {
     {"the multiply and add (new encoding)", 0x9b782140u, 0x9b182140u},
     {"the multiply and add (new encoding, 32 bits)", 0x1b6c75deu, 0x1b0c75deu},
     {"the multiply and add (new encoding, from the cache)", 0x9b6f64f4u, 0x9b0f64f4u},
-    {"the multiply and subtract (new encoding)", 0x9b628c20u, 0x9b220c20u},
-    {"the multiply and subtract (new encoding, 32 bits)", 0x1b628c20u, 0x1b220c20u},
+    // The compiler's own assembler is the judge here (scripts/x1/verify_plain_forms.py
+    // does the same for every instruction of the slice): maddpt x0,x1,x2,x3 is
+    // 0x9b620c20 and msubpt x0,x1,x2,x3 is 0x9b628c20, and the plain madd and msub of
+    // the same registers are 0x9b020c20 and 0x9b028c20. The fields are in the same
+    // places; only the two bits above the multiplier differ.
+    {"the multiply and add (new encoding)", 0x9b620c20u, 0x9b020c20u},
+    {"the multiply and subtract (new encoding)", 0x9b628c20u, 0x9b028c20u},
+    {"the multiply and add (new encoding, 32 bits)", 0x1b620c20u, 0x1b020c20u},
+    {"the multiply and subtract (new encoding, 32 bits)", 0x1b628c20u, 0x1b028c20u},
     {"the compare and select (new encoding): no plain form", 0x9ac86548u, 0u},
     {"the compare and select (new encoding, 32 bits): no plain form", 0x1ac86929u, 0u},
     {"the select with an immediate: no plain form", 0x11cc2908u, 0u},
