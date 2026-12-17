@@ -1676,6 +1676,17 @@ void probes_arm() {
   for (int k = 0; k < g_nprobes; ++k) {
     Probe& p = g_probes[k];
     memcpy(&p.orig, reinterpret_cast<void*>(p.addr), 4);
+    // A trap that is already there is the guest's own (the dyld has traps of its own) or
+    // the one a probe of an earlier run left in the file it runs from. Putting another
+    // trap over it would make the instruction that is put back when the probe fires the
+    // trap itself, and the guest's code would stay broken. So such a place is left alone.
+    if ((p.orig & 0xffe00000u) == 0xd4200000u) {
+      logf("ikernel: the probe at %#llx is not armed: there is already a trap there "
+           "(%#08x); the guest's file has to be installed again for it to be clean",
+           (unsigned long long)p.addr, p.orig);
+      p.armed = false;
+      continue;
+    }
     p.armed = poke(p.addr, kProbeBrk);
     if (!g_decoder_registration)
       logf("ikernel: probe %#llx (%#x): %s", (unsigned long long)p.addr, p.orig, p.armed ? "armed" : "cannot write");

@@ -424,14 +424,6 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
-  // The image table the dyld in the cache works with: on a device the dyld on the disk
-  // fills it in and copies it into the one in the cache before it jumps into the cache
-  // (dyld's prepareInCacheDyldAllImageInfos). The kernel stands in for that step. It is
-  // done after the program is mapped, because the copy of the dyld on the disk is mapped
-  // where it wants to be, and that is where the program would like to be as well.
-  // dyld is about to run: the places in it that find the cache and register its images are
-  // watched, so a crash in dyld says how far it came.
-  loader::watch_dyld_path();
   commpage::install();
   loader::Image exe;
   if (int e = loader::map_executable(path_buf, &exe)) {
@@ -472,14 +464,26 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   uint64_t lo, hi;
   uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
   loader::Image dyld;
-  // The dyld that runs is the one in the shared cache, as on a real device: the copy in the
-  // filesystem has no cache behind it, and its allocator (the free list it hands out memory
-  // from) stays empty, so every allocation it makes fails and it walks on a null pointer.
+  // On a device the dyld on the disk starts first: it fixes itself up, makes the table of
+  // images, stashes a pointer to its own state in the table of the copy in the cache
+  // (dyld's prepareInCacheDyldAllImageInfos) and then jumps into the copy in the cache
+  // (completeAllImageInfoTransition, which reads that pointer back). The copy in the
+  // cache cannot do that on its own: the table it works with is the one the copy on the
+  // disk made, and the pointer to it is in the table of the copy in the cache.
+  //
+  // So the copy on the disk is mapped and started, and it jumps by itself: it finds the
+  // cache with the shared region (which the kernel answers with the cache's base) and
+  // reads the entry of the copy in the cache out of the cache's header.
   uint64_t dyld_entry = loader::cache_dyld_entry();
-  if (!dyld_entry) {
-    if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
+  if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) {
+    if (!dyld_entry) fatal("cannot load dyld: errno %d", e);
+    logf("ikernel: cannot map the dyld on the disk: errno %d; the copy in the cache is started", e);
+  } else {
     dyld_entry = dyld.entry;
   }
+  // dyld is about to run: the places in it that find the cache and register its images are
+  // watched, so a crash in dyld says how far it came.
+  loader::watch_dyld_path(dyld.entry);
 
   {
     shm::Hold h(g->lock);
