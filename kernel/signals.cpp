@@ -26,6 +26,7 @@
 #include <cerrno>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 #include <linux/futex.h>
 
 #include "alloc_chain.h"
@@ -944,6 +945,26 @@ void read_guest_string(uint64_t addr, char* out, size_t cap) {
 
 }  // namespace
 
+// A piece of the guest's memory, written out to a file of its own.
+static void write_guest_bytes(const char* name, uint64_t addr, uint64_t size) {
+  if (!addr || !size || size > (1u << 20)) return;
+  int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    logf("ikernel: cannot write %s: %s", name, strerror(errno));
+    return;
+  }
+  std::vector<uint8_t> buf(size);
+  if (!read_guest(addr, buf.data(), size)) {
+    logf("ikernel: %s: the memory at %#llx cannot be read", name, (unsigned long long)addr);
+    close(fd);
+    return;
+  }
+  if (write(fd, buf.data(), size) != static_cast<ssize_t>(size))
+    logf("ikernel: %s: write failed", name);
+  close(fd);
+  logf("ikernel: %s: %llu bytes at %#llx", name, (unsigned long long)size, (unsigned long long)addr);
+}
+
 // The dyld's own allocator: a pool of memory with a chain of metadata in front of each
 // block. The metadata says where the block before it is (_prev; the low bit set means it
 // is the pool itself) and where the next one starts (_next; two flags sit in its low
@@ -1228,6 +1249,18 @@ static void dump_crashing_image(uint64_t pc) {
           memcpy(&sec_addr, s + 32, 8);
           memcpy(&sec_size, s + 40, 8);
           dump_allocator_chain(sec_addr, sec_size);
+          // The first block of the pool is the copy of the image table the dyld makes for
+          // itself; the table it works with has to point at it.
+          if (sec_addr) {
+            uint64_t copy = sec_addr + 16;
+            logf("ikernel: the dyld's copy of the image table: the block at %#llx", (unsigned long long)copy);
+            write_guest_bytes("dyld-ALL_IMAGE_INFO-copy.bin", copy, 0x100);
+            for (uint64_t off = 0; off < 0x40; off += 8) {
+              uint64_t v = 0;
+              if (read_guest(copy + off, &v, 8))
+                logf("ikernel:   +0x%02x = %#llx", off, (unsigned long long)v);
+            }
+          }
           break;
         }
       }
