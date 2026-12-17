@@ -99,6 +99,37 @@ constexpr Case kCntpct[] = {
     {"mrs x0, cntfrq_el0: left", 0xd53be000u, 0},
 };
 
+// The MTE instructions (FEAT_MTE): the guest's memory carries no tags here, so they are
+// nops. Their encodings come from the compiler (clang -march=armv8.5-a+memtag):
+// stg x3,[x4] = 0xd9200883, ldg x5,[x6] = 0xd96000c5, stzg x10,[x11] = 0xd960096a,
+// stz2g x12,[x13] = 0xd9e009ac, irg x0,x1,x2 = 0x9ac21020.
+// They are not in the tables above: those are the instructions that depend on what the
+// host lacks, and these do not (the guest's tags mean nothing to us either way).
+void test_mte() {
+  struct MteCase { const char* name; uint32_t in; };
+  const MteCase cases[] = {
+      {"stg x3, [x4]", 0xd9200883u},
+      {"ldg x5, [x6]", 0xd96000c5u},
+      {"stzg x10, [x11]", 0xd960096au},
+      {"stz2g x12, [x13]", 0xd9e009acu},
+      {"irg x0, x1, x2", 0x9ac21020u},
+  };
+  bool right = true, known = true;
+  for (const MteCase& c : cases) {
+    const uint32_t got = plain_form(c.in, {});
+    if (got != 0xd503201fu) {
+      printf("  %s: %#010x -> %#010x, want %#010x\n", c.name, c.in, got, 0xd503201fu);
+      right = false;
+    }
+    if (!is_plain(got) || is_plain(c.in)) known = false;
+  }
+  // The prefetch is in the space next to the tag instructions and must be left alone.
+  if (plain_form(0xd807aa98u, {}) != 0) right = false;
+  printf("the tag instructions:\n");
+  check(right, "each of them is a nop");
+  check(known, "which is known for one, and is left when met again");
+}
+
 template <size_t N>
 void test_cases(const char* what, const Case (&cases)[N], Lacks lacks) {
   bool right = true, known = true, none = true;
@@ -216,6 +247,7 @@ void test_ranges() {
 }  // namespace
 
 int main() {
+  test_mte();
   test_cases("without PAuth", kPauth, {.address_pac = true, .rcpc = false, .cntpct = false});
   test_cases("without RCpc", kRcpc, {.address_pac = false, .rcpc = true, .cntpct = false});
   test_cases("arm64e-v8.7", kArm64eV87,
