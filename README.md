@@ -1,3 +1,6 @@
+> **本仓库是 iDroid 在 iPhone Duo（arm64e.x1 / A20 Pro）上的工作分支**
+> —— 说明与当前进度见 **[README-Duo.md](README-Duo.md)**，逐轮日志的判读见 **[docs/](docs/)**。
+>
 <p align="center">
   <img src="assets/idroid-logo.svg" alt="iDroid" width="96" height="96">
 </p>

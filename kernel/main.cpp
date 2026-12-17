@@ -116,6 +116,7 @@ int main(int argc, char** argv) {
       proc::g_guest_env[proc::g_nguest_env++] = argv[++i];
     }
     else if (!strcmp(argv[i], "--probe-after") && i + 1 < argc) g_probe_after = static_cast<uint32_t>(atoi(argv[++i]));
+    else if (!strcmp(argv[i], "--dyld-probes")) loader::g_dyld_probes = true;
     else if (!strcmp(argv[i], "--poke") && i + 1 < argc) {
       char* end;
       uint64_t addr = strtoull(argv[++i], &end, 16);

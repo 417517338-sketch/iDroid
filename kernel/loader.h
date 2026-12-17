@@ -70,6 +70,8 @@ uint64_t all_image_info_addr();
 void dump_cache_maps();
 // Watches the places in the cache's dyld that find the cache and register its images.
 void watch_dyld_path(uint64_t disk_entry);
+// --dyld-probes: watch the dyld's path with probes (they leave traps in the guest's file).
+extern bool g_dyld_probes;
 // Maps the segment the dyld builds its allocator in (see the kernel's loader.cpp).
 void map_dyld_allocator_section();
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.

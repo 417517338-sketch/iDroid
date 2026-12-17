@@ -31,6 +31,8 @@
 
 namespace idroid::loader {
 
+bool g_dyld_probes = false;
+
 // The guest address of the dyld's image table, once it has been filled.
 static uint64_t g_all_image_info = 0;
 
@@ -1295,6 +1297,12 @@ void watch_dyld_path(uint64_t disk_entry) {
   static bool watched = false;
   if (watched || !g_cache.dyld_mh) return;
   watched = true;
+  // A probe is a trap written over the guest's code, and the guest's code is the file the
+  // firmware is made of: arming one leaves a trap in the guest's file, and the next round
+  // starts with a guest whose file is not clean. The path was watched while the dyld's
+  // allocator was the open question; it is not any more, so the probes are only armed
+  // when they are asked for (--dyld-probes).
+  if (!g_dyld_probes) return;
   struct Point { uint64_t addr; const char* what; int reg = -1; int64_t off = 0; };
   const Point points[] = {
       {g_cache.dyld_entry, "the entry dyld starts at"},

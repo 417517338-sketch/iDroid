@@ -1449,6 +1449,35 @@ static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, ui
   return result;
 }
 
+namespace {
+// The guest's heartbeat: how many calls it has made and which one it made last. A guest
+// that is stuck shows a count that does not move; a guest that spins in one call shows
+// that name again and again. Both are written into the file of the guest's words, so a
+// look at its tail says where the guest is.
+std::atomic<uint64_t> g_calls{0};
+uint32_t g_last_call = 0;
+uint64_t g_same_call = 0;
+}  // namespace
+
+void bsd_heartbeat(uint32_t n) {
+  const uint64_t total = g_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n == g_last_call) {
+    ++g_same_call;
+  } else {
+    g_last_call = n;
+    g_same_call = 1;
+  }
+  if (total % 2000 == 0 || g_same_call == 1000) {
+    char buf[192];
+    const int len = snprintf(buf, sizeof buf,
+                             "ikernel: the guest made %llu calls; the last is %s (%llu in a row)\n",
+                             (unsigned long long)total, bsd_name(n), (unsigned long long)g_same_call);
+    if (len > 0) note_words(buf, static_cast<size_t>(len));
+  }
+}
+
+const char* bsd_last_call_name() { return bsd_name(g_last_call); }
+
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   // What the guest asks the kernel for, in order. The dyld's way into the shared cache
   // is not known, so it is watched rather than guessed: every call, with its name and
@@ -1462,6 +1491,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
            (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2]);
     }
   }
+  bsd_heartbeat(n);
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {

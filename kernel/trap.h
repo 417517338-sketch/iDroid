@@ -87,6 +87,8 @@ int32_t volume_dev(int fd);
 int32_t audit_auid_of(int32_t asid);
 
 const char* bsd_name(int num);
+// The name of the call the guest made last (empty when it has made none).
+const char* bsd_last_call_name();
 const char* mach_name(int num);
 
 }  // namespace idroid::trap
