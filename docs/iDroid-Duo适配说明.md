@@ -3329,3 +3329,90 @@ ikernel: the cache's dyld: 418 returns are followed by a branch (the dyld on the
 
 ★ 顺带修掉了池状态诊断的找法：池对象要按**地址与大小那一对**（池的 +0x20 与 +0x28）认，
 不是按「等于池内存地址的那个字」（那是「最后一块空闲元数据」，会差 24 字节）。
+
+## 26. b78：x1 的「寄存器形式返回」（40 次 SIGILL）与自检签名的修正
+
+### 26.1 b77 的日志：访客真的启动起来了
+
+- `files/fwprep.log` 的 mtime = **2026-12-18 13:53:18** ⇒ 固件真的用新 fwprep 重准备过；
+  缓存里 **399 处 `autibsppc`（0xf3a0 族）全是 NOP（0xd503201f）**，0x5520 族全是 RET ✓
+- 访客：**57,532 次 trap、400 次系统调用、54 个进程结束**；
+  configd / securityd / cloudd / apsd / accountsd / identityservicesd / locationd / timed /
+  wifid / nanoregistryd / audiomxd / UserEventAgent / mobileassetd / nsurlsessiond 都起来了。
+- 分配器不再崩（b74–b76 的分配器元数据问题随重准备固件一起解决）。
+- 剩下的三类崩溃：**SIGILL ×40**、**SIGSEGV ×10**、**SIGTRAP ×6**。
+
+### 26.2 SIGILL 的根因：x1 的「寄存器形式返回」
+
+故障指令：**`0xd65f0ff0`**（23 次在缓存里的 `0x18221a414`，17 次在缓存外的 `0x197374c94`）。
+LLVM 21（NDK r29 的 llvm-objdump）自己的名字是 **`retabsppcr x16`**：
+
+| 指令字 | LLVM 21 | 含义 |
+| --- | --- | --- |
+| `0xd65f0bff` | `retaa` | 无操作数的返回（跳 X30） |
+| `0xd65f0fff` | `retab` | 无操作数的返回（跳 X30） |
+| `0xd65f0be0` / `0xd65f0bfd` | `retaasppcr x0` / `x29` | 寄存器形式（modifier 在 bits 4:0） |
+| `0xd65f0fe0` / `0xd65f0ff0` | `retabsppcr x0` / `x16` | 寄存器形式 |
+
+★ **语义（Arm ISA DDI 0602, 2024-12）**：RETAASPPCR / RETABSPPCR
+「authenticates the address that is held in **LR**, using SP as the first modifier,
+the value in the specified register as the **second modifier**, and branches to the
+authenticated address」⇒ **地址在链接寄存器里，指令里的寄存器只是 modifier**
+⇒ 普通形式 = **RET（跳 X30）**。
+
+★ 现场佐证：故障时 `x16 = 0x1821fd29c`、`x30 = 0x182237748`，**两者不相等**
+⇒ 「跳 X16」是错的解释。
+
+### 26.3 以前为什么漏了（覆盖不全）
+
+| 位置 | 原来的判据 | 漏掉的 |
+| --- | --- | --- |
+| `kernel/plain_forms.h` | `w == 0xd65f0bff || w == 0xd65f0fff` | 寄存器形式（Rm ≠ 31） |
+| `kernel/isa_compat.cpp` | `insn == 0xd65f0bff || insn == 0xd65f0fff` | 同上（软件模拟路径） |
+| `tools/fwprep/cache.go` | `w == insnRetaa || w == insnRetab` | 同上（共享缓存的改写） |
+
+⇒ 三个地方都只认「无操作数」的那两个字面量，**寄存器形式一条都没改写** ⇒ 宿主不认 ⇒ SIGILL。
+
+### 26.4 b78 的改法
+
+判据统一成族掩码（**bits 4:0 是那个 modifier 寄存器**）：
+
+```
+(w & 0xffffffe0) == 0xd65f0be0   // RETAASPPCR
+(w & 0xffffffe0) == 0xd65f0fe0   // RETABSPPCR
+    => 0xd65f03c0 (RET)
+```
+
+- `kernel/plain_forms.h`：访客自己的映像，运行时整页改写；
+- `kernel/isa_compat.cpp`：页改不了时的软件模拟，**跳 X30**；
+- `tools/fwprep/cache.go`：**共享缓存**，准备阶段改写（★ 不重准备固件就不生效）。
+
+验证：`tests/host/plainformtest.cpp` 与 `tools/fwprep/cache_test.go` 各加 6 个用例；
+`scripts/x1/verify_plain_forms.py` 把寄存器形式加进样本表，并注明「按规范判定」的理由
+（解码器的措辞看不出「地址在链接寄存器里」）。
+
+### 26.5 自检的签名修正（b77 的误报）
+
+b76 的自检数「**ret 后面跟分支**」，阈值 32。但正确准备的缓存里这个数是 **236**，不是 7：
+x1 自己的新返回（0x5520 族）也写成 RET，而其中 229 处后面跟分支——那正是 x1 的尾调用。
+⇒ b77 的日志第一行是**误报**。
+
+正确的签名是「**nop 后面跟分支**」：认证被写成 NOP 时，它就站在自己的尾调用前面。
+
+| 准备方式 | ret | ret+分支 | nop | **nop+分支** |
+| --- | --- | --- | --- | --- |
+| 磁盘上的 dyld（没人准备） | 1387 | 7 | 28 | **0** |
+| 旧 fwprep（认证写成 RET） | 3481 | 418 | 4392 | **39** |
+| 现在的 fwprep（认证写成 NOP） | 3082 | 236 | 4791 | **221** |
+
+三个数字互相印证：nop 4791 = 4392 + 399；ret 3082 = 3481 − 399；ret+分支 236 = 418 − 182；
+nop+分支 221 = 39 + 182。⇒ b78 数 nop+分支，阈值 **100**。
+
+### 26.6 新诊断：崩溃在缓存里的哪个库
+
+访客在共享缓存的库里崩溃时，日志里原本只有一个地址。b78 在崩溃报告里加了一行
+（走缓存自己的 image list：代码范围取自 image 的 Mach-O 段，路径取自 `path_offset`）：
+
+```
+ikernel:   the fault is in the cache image /usr/lib/system/libsystem_xxx.dylib
+```
