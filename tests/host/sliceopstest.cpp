@@ -115,9 +115,28 @@ void test_minmax() {
   check(opcode(0x9ac56483u) == 25, "umax is the opcode 25 (the greater, unsigned)");
   check(opcode(0x9ac868e6u) == 26, "smin is the opcode 26 (the lesser, signed)");
   check(opcode(0x9acb6149u) == 24, "smax is the opcode 24 (the greater, signed)");
-  // The immediate form says which of the four it is in bits 20:18: umax x3,x4,#0x10 is
-  // 0x91c44083, and the kind is 1, which is the opcode 25.
-  check(((0x91c44083u >> 18) & 7) + 24 == 25, "the immediate form's kind is the same four");
+  // The immediate form has a layout of its own: the four kinds in bits 20:18 (the
+  // same four in the same order) and the immediate in bits 17:10, eight bits wide. The
+  // words below are the ones the compiler of the A20 Pro emits
+  // (clang -march=armv8.7-a+cssc), so this test knows the encoding and not a guess.
+  check(cssc_imm_kind(0x91c44083u) == 1, "umax x3,x4,#0x10 is the kind 1 (umax)");
+  check(cssc_imm_kind(0x11c10108u) == 0, "smax w8,w8,#0x40 is the kind 0 (smax)");
+  check(cssc_imm_kind(0x11c90108u) == 2, "smin w8,w8,#0x40 is the kind 2 (smin)");
+  check(cssc_imm_kind(0x11cd0108u) == 3, "umin w8,w8,#0x40 is the kind 3 (umin)");
+  check(cssc_imm8(0x91c44083u) == 0x10, "the immediate of umax x3,x4,#0x10 is 16");
+  check(cssc_imm8(0x11c50108u) == 0x40, "the immediate of umax w8,w8,#0x40 is 64");
+  check(cssc_imm8(0x11c3fd08u) == 0xff, "the immediate of smax w8,w8,#-1 is 255");
+  check(cssc_imm8(0x11c20108u) == 0x80, "the immediate of smax w8,w8,#-0x80 is 128");
+  check(cssc_imm8(0x11cc0d08u) == 0x03, "the immediate of umin w8,w8,#0x03 is 3");
+  check(cssc_imm8(0x11c7fd08u) == 0xff, "the immediate of umax w8,w8,#0xff is 255");
+  // The two signed kinds take the immediate as a signed number, the two unsigned kinds
+  // as an unsigned one.
+  check(cssc_imm_value(0x11c3fd08u) == 0xffffffffffffffffull, "smax #0xff is -1");
+  check(cssc_imm_value(0x11c20108u) == 0xffffffffffffff80ull, "smax #0x80 is -128");
+  check(cssc_imm_value(0x11c1fd08u) == 0x7f, "smax #0x7f is 127");
+  check(cssc_imm_value(0x11c7fd08u) == 0xff, "umax #0xff is 255");
+  check(cssc_imm_value(0x11cc0d08u) == 3, "umin #0x03 is 3");
+  check(cssc_imm_value(0x91c44083u) == 0x10, "umax #0x10 is 16");
 
   const uint64_t minus1 = 0xffffffffffffffffull;
   check(cssc_minmax(24, minus1, 1, true) == 1, "smax of -1 and 1 is 1");
@@ -133,11 +152,32 @@ void test_minmax() {
   check(cssc_minmax(27, 0xffffffffull, 1, false) == 1, "umin w of -1 and 1 is 1");
   check(cssc_minmax(27, 0x1ffffffffull, 1, false) == 1, "umin w ignores the upper half");
   // The immediate form: the same four, with the immediate as the second operand.
-  check(cssc_minmax_imm(25, 3, 10, true) == 10, "umax of 3 and 10 is 10");
-  check(cssc_minmax_imm(25, 30, 10, true) == 30, "umax of 30 and 10 is 30");
-  check(cssc_minmax_imm(27, 3, 10, true) == 3, "umin of 3 and 10 is 3");
-  check(cssc_minmax_imm(26, 0xffffffffffffffffull, 10, true) == 0xffffffffffffffffull,
-        "smin of -1 and 10 is -1");
+  // The one that killed the guest is the first of them: umax w8,w8,#0x40 is 0x11c50108,
+  // and a decoder that reads the immediate in bits 15:10 (six bits) turns it into #0 and
+  // lets the guest build a table whose capacity is zero.
+  check(cssc_minmax_imm(0x11c50108u, 0) == 0x40, "umax of 0 and #0x40 is 64");
+  check(cssc_minmax_imm(0x11c50108u, 100) == 100, "umax of 100 and #0x40 is 100");
+  check(cssc_minmax_imm(0x91c42908u, 3) == 10, "umax of 3 and #10 is 10");
+  check(cssc_minmax_imm(0x91c42908u, 30) == 30, "umax of 30 and #10 is 30");
+  check(cssc_minmax_imm(0x91cc2908u, 3) == 3, "umin of 3 and #10 is 3");
+  check(cssc_minmax_imm(0x91c02908u, 0xffffffffffffffffull) == 10,
+        "smax of -1 and #10 is 10");
+  check(cssc_minmax_imm(0x91c02908u, 0) == 10, "smax of 0 and #10 is 10");
+  check(cssc_minmax_imm(0x91c82908u, 0xffffffffffffffffull) == 0xffffffffffffffffull,
+        "smin of -1 and #10 is -1");
+  check(cssc_minmax_imm(0x11c10108u, 0) == 0x40, "smax of 0 and #0x40 is 64");
+  check(cssc_minmax_imm(0x11c90108u, 100) == 0x40, "smin of 100 and #0x40 is 64");
+  check(cssc_minmax_imm(0x11cd0108u, 100) == 0x40, "umin of 100 and #0x40 is 64");
+  // The negative immediates: the 32-bit form compares the lower halves only, so its
+  // result is 32 bits wide, and the 64-bit form keeps the sign.
+  check(cssc_minmax_imm(0x11c3fd08u, 0) == 0, "smax of 0 and #-1 is 0");
+  check(cssc_minmax_imm(0x11c3fd08u, 0xffffffffffffffffull) == 0xffffffffull,
+        "smax of -1 and #-1 is -1 in the 32-bit form");
+  check(cssc_minmax_imm(0x91cbfd08u, 0) == 0xffffffffffffffffull, "smin of 0 and #-1 is -1");
+  check(cssc_minmax_imm(0x11c20108u, 0) == 0, "smax of 0 and #-0x80 is 0");
+  check(cssc_minmax_imm(0x11c1fd08u, 200) == 200, "smax of 200 and #0x7f is 200");
+  check(cssc_minmax_imm(0x11c7fd08u, 3) == 0xff, "umax of 3 and #0xff is 255");
+  check(cssc_minmax_imm(0x11cc0d08u, 10) == 3, "umin of 10 and #0x03 is 3");
   // The smallest negative number has no positive counterpart: it is its own absolute value.
   check(cssc_minmax(25, 0x8000000000000000ull, 1, true) == 0x8000000000000000ull,
         "umax of the smallest number and 1 is the smallest number");

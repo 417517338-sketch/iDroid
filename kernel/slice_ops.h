@@ -85,9 +85,8 @@ inline uint64_t abs64(uint64_t x) {
 // The compare and select of the slice: the four kinds of the minimum and the maximum of
 // FEAT_CSSC. The opcode is 24 (the greater one, signed), 25 (the greater one, unsigned),
 // 26 (the lesser one, signed) and 27 (the lesser one, unsigned). The compiler's own
-// assembler says so: umin x0,x1,x2 is 0x9ac26c20, umax x3,x4,x5 is 0x9ac56483,
-// smin x4,x5,x6 is 0x9ac868e6 and smax is 0x9acb6149. The immediate form (0x11c0 and
-// 0x91c0) says which of the four it is in bits 20:18, the same four in the same order.
+// assembler says so: smax x4,x5,x6 is 0x9ac660a4, umax x4,x5,x6 is 0x9ac664a4,
+// smin x4,x5,x6 is 0x9ac668a4 and umin x4,x5,x6 is 0x9ac66ca4.
 //
 // These instructions produce the value and nothing else: they do not write the flags
 // (Armv8.7-A, FEAT_CSSC: "the CSSC instructions do not mutate flags"). The compiler
@@ -114,9 +113,36 @@ inline uint64_t cssc_minmax(unsigned op, uint64_t a, uint64_t b, bool is64) {
   return a_less ? a : b;
 }
 
-// The same, with the second operand an immediate in bits 15:10.
-inline uint64_t cssc_minmax_imm(unsigned op, uint64_t value, uint64_t imm, bool is64) {
-  return cssc_minmax(op, value, imm, is64);
+// The immediate form of the same four (0x11c0 and 0x91c0). Its layout is not the one of
+// the register form: the four kinds are in bits 20:18 (0 smax, 1 umax, 2 smin, 3 umin,
+// the same four in the same order) and the immediate is in bits 17:10, eight bits wide.
+// The two signed kinds take the immediate as a signed number and the two unsigned kinds
+// as an unsigned one; bit 31 says whether the instruction is the 64-bit form.
+//
+// The compiler of the A20 Pro is the judge, and it says that six bits are too few:
+// umax w8,w8,#0x40 is 0x11c50108 (the immediate 64), smax w8,w8,#-1 is 0x11c3fd08 (the
+// immediate 255, that is -1), smax w8,w8,#-0x80 is 0x11c20108 (the immediate 128, that is
+// -128) and umin w8,w8,#0x03 is 0x11cc0d08. Six bits cannot hold 64, so a decoder that
+// reads the immediate in bits 15:10 loses the top two bits of every immediate that is
+// not small, and reads the negative ones as positive garbage.
+inline unsigned cssc_imm_kind(uint32_t w) { return (w >> 18) & 7u; }
+inline unsigned cssc_imm8(uint32_t w) { return (w >> 10) & 0xffu; }
+
+// The immediate as the operand it is: signed for smax and smin, unsigned for umax and umin.
+inline uint64_t cssc_imm_value(uint32_t w) {
+  const unsigned op = 24 + cssc_imm_kind(w);
+  const unsigned imm8 = cssc_imm8(w);
+  if (cssc_signed(op)) {
+    return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(imm8)));
+  }
+  return static_cast<uint64_t>(imm8);
+}
+
+// The value of the instruction with an immediate: the word itself carries the second
+// operand, so the word is all the kernel needs.
+inline uint64_t cssc_minmax_imm(uint32_t w, uint64_t value) {
+  return cssc_minmax(24 + cssc_imm_kind(w), value, cssc_imm_value(w),
+                      (w & 0x80000000u) != 0);
 }
 
 }  // namespace idroid::slice_ops

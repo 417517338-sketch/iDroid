@@ -597,15 +597,13 @@ bool emulate_one(ucontext_t* uc) {
       // The select with an immediate: what the compiler of the A20 Pro emits in place of a
       // compare, a move of the immediate and a conditional select. It is the same minimum
       // and the same maximum of FEAT_CSSC, and like them it does not write the flags. The
-      // bits 20:18 say which of the four kinds it is (the same four in the same order), and
+      // bits 20:18 say which of the four kinds it is (the same four in the same order),
+      // the immediate is in bits 17:10 (eight bits; signed for the two signed kinds) and
       // the bit 31 of the instruction says whether the compare is of the whole register.
-      const unsigned kind = (insn >> 18) & 7;
       const unsigned rn = (insn >> 5) & 31;
       const unsigned rd = insn & 31;
-      const uint64_t imm = (insn >> 10) & 0x3fu;
       const uint64_t value = rn == 31 ? m.sp : m.regs[rn];
-      const uint64_t result =
-          slice_ops::cssc_minmax_imm(24 + kind, value, imm, (insn & 0x80000000u) != 0);
+      const uint64_t result = slice_ops::cssc_minmax_imm(insn, value);
       if (rd != 31) m.regs[rd] = result;
       g_last_detail = result;
       m.pc += 4;
