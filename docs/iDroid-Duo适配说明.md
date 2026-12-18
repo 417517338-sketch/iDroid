@@ -3942,3 +3942,118 @@ b81/b82 说「写进去的容量读回来是 0」，并把可能列成「写丢�
 再收一份完整开机的日志。若确实卡住，b84 加四样纯日志诊断：
 每 10 秒的访客进程表、每个进程最后 3 次 syscall、磁盘 dyld `0x48bcf4` 附近的字节、
 访客与宿主的内存用量。
+### 30.10 ★★★ b83 的第二份日志：访客到了 SpringBoard，病根是**x1 缓存一块补丁都没打**（2026-12-18 23:17 收集）
+
+b83 第一次的日志只覆盖开机后 41 秒。杀掉 app 重开后的第二份覆盖了完整开机：
+**5,042,235 字节 / 74,686 行 / 250,918 次陷阱**；SIGSEGV **0**、SIGILL **0**、
+abort（brk #1）5 次（tccd / chronod / **SpringBoard** ×2 / medialibraryd / atc）。
+
+★ **SpringBoard 起来了**（pid 29，随后 respring 一次 pid 318）：访客第一次走到桌面那一层。
+
+#### 30.10.1 SpringBoard 死于一个未捕获的 Objective-C 异常
+
+    CoreFoundation's message: *** Terminating app due to uncaught exception
+      'CASecureIndicatorLayerInvalidName', reason: 'Invalid indicator name Camera' ***
+    First throw call stack: (0x180683068 0x18040f854 0x1806fbcac 0x1843e43fc
+      0x18433c378 0x184281d34 0x184281e30 ×5 0x18427eb80 0x18427c014 0x18427c710
+      0x1848730ec 0x18066d550 …)
+
+用缓存的映像表把每一帧定名后，这条链是：
+
+    UIKitCore → QuartzCore（Core Animation）→ CoreFoundation → libobjc
+              → libc++abi（异常展开）→ terminate → abort() → brk #1
+
+* **这是相机隐私指示器**：SpringBoard 建一个名字叫 "Camera" 的 `CASecureIndicatorLayer`，
+  Core Animation 说这个名字不认。
+* 栈里 `QuartzCore + 0x21d34`/`+0x21e30` 重复 5 次处，反汇编出来是**在一张链表上找东西的循环**
+  （`ldr x8, [x24, x26, lsl #3]` → 比 → `bl` → `add x26, x26, #1`）—— CA 找 surface 的那段。
+* 另外两个异常无关：`medialibraryd` 的 `no such table: entity_revision`（媒体库的库没建好）、
+  `atc` 的同类。
+
+#### 30.10.2 ★★★ 病根：x1 的缓存**一块补丁都没打**
+
+`tools/fwprep/cache.go` 的 `selectCodePatches()`：
+
+    // The patches above were made for the older cache format (dyld_v1arm64ex1). The newer
+    // one (dyld_v1arm64ex1, the A20 Pro's system) lays its images out differently, so
+    // the addresses do not match: they are not applied there.
+    if bytes.HasPrefix(magic, []byte("dyld_v1arm64ex")) {
+        activePatches = nil
+        return
+    }
+
+上游为「没有 GPU」准备的整套补丁 —— QuartzCore 改走 CPU 渲染器、`CAMetalContextCreate` 立刻返回
+NULL、`CA::OGL::Context::push_surface` 的断言、CoreImage 用 `CI::SWContext`、chronod 的
+`query_displays` 重试预算、NeutrinoCore、PencilKit、PosterBoard、WebCore、`_FBSSnapshot` ……
+**全是按 iPhone 14 缓存的地址写的** ⇒ x1 布局不同 ⇒ **一条也不打**。
+⇒ 访客把上游在 iPhone 14 上早已解决过的每一个「没有 GPU」的坑原样踩了一遍。
+
+内核自己的 `restore_metal_compositor()`（把 Metal 合成器放回去，好让窗口服务器用 GPU）
+**也是按 iPhone 14 的地址** ⇒ 对 Duo 失败 ⇒ 日志里那句
+`the cache's QuartzCore is not the one known: the window server stays on the CPU`
+⇒ **访客的窗口服务器确实在用 CPU 渲染**（内核知道）。
+
+#### 30.10.3 ★★ 上游早就知道这条崩溃，解法现成
+
+app 的 `Kernel.java` 注释（上游自己写的）：
+
+> Drawn on the CPU, going Home from an app can abort backboardd ("found != slist->end ()",
+> push_surface, ogl-context.cpp, under CA::OGL::AsynchronousNode::retain_surface), and
+> SpringBoard starts again. … Without Core Animation's asynchronous layers the path is not taken.
+
+⇒ 解法是 `CA_DISABLE_ASYNCHRONOUS=1`。★ **但这一轮它没生效**：app 只在「它以为访客走 CPU」时设它，
+而那个「以为」来自**宿主 GPU 的选项**，不是内核的事实 ⇒ 宿主 GPU 在跑 ⇒ app 以为访客用 GPU
+⇒ **没设** ⇒ CA 的异步层照走 ⇒ 撞进上面那条崩溃。
+
+#### 30.10.4 b84 改的：让**内核**来设那个变量
+
+* `kernel/loader.h/.cpp`：新增 `loader::g_cpu_compositor`（窗口服务器走 CPU 时为真）；
+* `kernel/proc.cpp`：`guest_env()` 在它为真时给**每个**访客程序加
+  `CA_DISABLE_ASYNCHRONOUS=1`（app 已设过就不重复；环境变量位从 18 扩到 19）；
+* 日志多打一行：`CA_DISABLE_ASYNCHRONOUS=1 is given to the guest's programs`。
+
+★ 只改内核，**不用重装固件**。
+
+#### 30.10.5 下一轮（b85）的那件大事：给 x1 缓存一份补丁
+
+★ **按内容找站点，不要按地址。** 已找到一个样板：x1 的 `push_surface` 断言在 **0x1842da9a4**
+（`mov w2, #0x51d` = 1309 行 ＋ `bl __assert_rtn`；字符串 "ogl-context.cpp" 在 0x18468c8e2）；
+上游在 iPhone 14 上打的位置是 0x18434F8C4，4 个字
+（`mov x0,x21; mov x1,x20; bl Context::add_surface; b found`）⇒ **要打的是通向断言的那条分支**，
+不是断言本身；x1 里那两条分支在 0x1842da7cc / 0x1842da82c 附近（1295/1296 行的断言），
+1309 行那条的入口还没找到（第一遍扫描把 TBZ 的立即数按 19 位算，它是 14 位 ⇒ 漏了）。
+
+更省事的路子：**内核在加载缓存后按模式扫自己的那份页**（像 `restore_metal_compositor()` 那样改
+访客的页副本）⇒ 不必改 fwprep，也不必重装固件。
+
+### 30.11 b84 的交付
+
+| 东西 | 值 |
+|---|---|
+| 版本名 / 版本号 | 0.9-54-gDUO / 233 |
+| APK | `IDuo-v0.8-b84.apk`，md5 `6ce8e5ddc472f66881f411e3b16602c6`，26,711,699 字节 |
+| 补丁 | `idroid-duo-v0.9-min-b84.patch`（基线 upstream v0.9 = aece28c） |
+| 仓库提交 | `cd0ed45`（b84 内核改动） |
+| 固定下载地址 | https://www.chsrus.com/iDroid-Duo/IDuo-latest.apk |
+| 资料空间 | /iDroid-Duo/ |
+
+★ 只改内核，**不用重装固件**；签名固定，`adb install -r` 直接覆盖安装。
+★ 本轮的硬指标：SpringBoard 不再死于 `CASecureIndicatorLayerInvalidName`（若它起来了，就只剩显示通路）。
+
+### 30.12 用户报告的「全黑 + 约 1 秒一次的震动」
+
+b83 上强杀进程重开 app ⇒ 全黑 + 马达约每秒震一次。判读：
+
+* app 只在访客 home-ready 出现 3 秒后才开震动检测（`HapticLink.play()` 的 guard），
+  而 b83 的访客从未进过桌面 ⇒ 那道 guard 从没开；
+* b83 访客日志里没有 `idroid-haptic` / `haptic.sock` ⇒ 访客的震动驱动那次连接都没建立；
+* 宿主 logcat 里 `iDroidHaptic` 只有 `played by Haptics` 两行（app 启动时创建 Haptics）
+  ⇒ 那次运行里没有震动事件被播出去。
+
+⇒ 震动来自**宿主侧**（Android 系统或 app 自己的界面），不是 iOS 的 actuator；
+⇒ 并且它是**症状不是原因**（黑屏的直接原因仍是 SpringBoard 死于 `CASecureIndicatorLayerInvalidName`，
+b83 日志第 62420 / 67969 行）。
+
+★ 下次收日志时宿主 logcat 会一起进包（`logcat.txt`）⇒ 找 `VibratorManagerService` / `vibrator`
+条目即可分清是系统还是 app；若是 app，最像「1 秒一次」的是 `WatchCase` 的 `CLOCK_TICK`
+（`WatchCase.java:696`，表冠惯性滑动的每个刻度）。

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b83</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b84</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -31,87 +31,75 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b83</h1>
-<p class="sub"><b>病根找到了，而且是我们的</b>：b81 那 60 次 SIGSEGV 不是访客写丢了什么，
-而是<b>我们内核自己把访客的 <code>umax w8,w8,#0x40</code> 模拟成了 <code>umax w8,w8,#0</code></b>
-—— CSSC 立即数形式在 <b>bits 17:10</b>（8 位），我们读成了 <b>bits 15:10</b>（6 位）。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b84</h1>
+<p class="sub"><b>访客已经走到 SpringBoard 了</b>：b83 的第二份日志里 SpringBoard 起来了（pid 29），
+随后死于一个未捕获的 Objective-C 异常——<b>相机隐私指示器</b>的名字 Core Animation 不认。
+而根子不在我们：<b>x1 的缓存一块补丁都没打</b>。</p>
 
-<div class="ok"><b>与 b72–b82 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b83.apk</code><br>
-<b>不用重装固件</b>（b83 只改内核）。<br>
-本轮唯一的硬指标：<b>SIGSEGV 从 60 降到 0</b>。</div>
+<div class="ok"><b>与 b72–b83 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b84.apk</code><br>
+<b>不用重装固件</b>（b84 只改内核）。</div>
 
-<h2>编码是 clang 说了算</h2>
-<p>访客跑在 arm64e.x1（A20 Pro，有 FEAT_CSSC），宿主是 XRing O3（ARMv8，<b>没有</b> FEAT_CSSC）
-⇒ CSSC 必须由内核软件模拟。用 NDK r29 的 clang 21 汇编
-（<code>-march=armv8.7-a+cssc</code>）+ <code>llvm-objdump -d</code> 实测：</p>
+<h2>这一轮的关键数字</h2>
 <table>
-<tr><th>汇编</th><th>编码</th><th>bits 17:10（对）</th><th>bits 15:10（我们读到的）</th></tr>
-<tr><td><code>umax w8, w8, #0x40</code></td><td>0x11c50108</td><td><b>0x40 = 64</b></td><td>0x00</td></tr>
-<tr><td><code>smax w8, w8, #-1</code></td><td>0x11c3fd08</td><td>0xff = -1</td><td>0x3f</td></tr>
-<tr><td><code>smax w8, w8, #-0x80</code></td><td>0x11c20108</td><td>0x80 = -128</td><td>0x00</td></tr>
-<tr><td><code>umax w8, w8, #0xff</code></td><td>0x11c7fd08</td><td>0xff = 255</td><td>0x3f</td></tr>
-<tr><td><code>umin w8, w8, #0x03</code></td><td>0x11cc0d08</td><td>0x03</td><td>0x03</td></tr>
+<tr><th></th><th>b81</th><th>b83</th></tr>
+<tr><td>SIGSEGV</td><td>60</td><td><b>0</b></td></tr>
+<tr><td>SIGILL</td><td>0</td><td><b>0</b></td></tr>
+<tr><td>日志</td><td>3.8 MB</td><td><b>5.0 MB（完整开机）</b></td></tr>
+<tr><td>访客走到</td><td>崩溃循环</td><td><b>SpringBoard 起来了</b></td></tr>
 </table>
-<p>立即数字段是 <b>8 位</b>，smax/smin 符号扩展、umax/umin 零扩展；
-<b>6 位装不下 64</b> ⇒ 读 6 位必然读错。</p>
 
-<h2>故障链（grow 在 0x181cf83f0，b81 日志导出的原话）</h2>
-<pre>0x181cf8428  add  w8, w8, #0x1        ← 向上取整到 2 的幂
-0x181cf842c  umax w8, w8, #0x40       ← ★★★ 容量下限 64（0x11c50108）
-0x181cf8430  str  w8, [x0, #0x10]     ← ★★ 容量写在这里
-0x181cf8438  umull x0, w8, w9         ← 新表多大（24 字节一槽）
-0x181cf8440  bl   malloc
-0x181cf8444  str  x0, [x19]           ← 新表基址</pre>
-<p>访客要的新容量是 0 ⇒ <code>sub w8,w1,#1</code> 得 0xffffffff ⇒ 摊开位后
-<code>add #1</code> <b>回绕成 0</b> ⇒ <b><code>umax #0x40</code> 就是那道保险</b>（把它抬回 64）。
-我们读成 <code>#0</code> ⇒ <b>保险丝被剪</b> ⇒ 容量 0 ⇒ 掩码 0xffffffff
-⇒ 槽地址飞出约 100 GB ⇒ 60 次 SIGSEGV。</p>
-<div class="warn"><b>更正 b81/b82 的结论</b>：当时写的是「写进去的容量，在写与读之间被抹掉了」。
-<b>没有东西被抹掉</b> —— 写进去的值<b>本身就是 0</b>，因为我们自己把 <code>umax #0x40</code>
-执行成了 <code>umax #0</code>。b81 的算术证明（fault == 基址 + 索引×24，56/56 逐位相等）依然成立。</div>
+<h2>SpringBoard 怎么死的</h2>
+<pre>CoreFoundation's message: *** Terminating app due to uncaught exception
+  'CASecureIndicatorLayerInvalidName', reason: 'Invalid indicator name Camera' ***
+First throw call stack: (0x180683068 0x18040f854 0x1806fbcac 0x1843e43fc
+  0x18433c378 0x184281d34 0x184281e30 0x184281e30 0x184281e30 0x184281e30
+  0x184281e30 0x18427eb80 0x18427c014 0x18427c710 0x1848730ec …)</pre>
+<p>用缓存的映像表把每一帧定名：<b>UIKitCore → QuartzCore（Core Animation）→ CoreFoundation →
+libobjc → libc++abi → terminate → abort()</b>。栈里 QuartzCore 那一段重复 5 次，反汇编出来是
+「在一张链表上找 surface」的循环。</p>
 
-<h2>波及面：不止 libswiftCore</h2>
-<p>普查访客代码里所有 CSSC 立即数指令（扫 b81 日志包的 __TEXT 段）：</p>
-<table>
-<tr><th>库</th><th>CSSC 立即数指令</th><th>旧解码读错</th></tr>
-<tr><td>QuartzCore</td><td>58</td><td><b>7</b></td></tr>
-<tr><td>dyld</td><td>6</td><td><b>1</b></td></tr>
-<tr><td>libswift_Concurrency</td><td>38</td><td>0</td></tr>
-<tr><td>libsystem_c</td><td>13</td><td>0</td></tr>
-<tr><td>libswiftCore（故障点附近）</td><td>9</td><td>0</td></tr>
-<tr><td>libobjc</td><td>5</td><td>0</td></tr>
-<tr><td><b>合计</b></td><td><b>135</b></td><td><b>8</b></td></tr>
-</table>
-<p>读错的 8 条里，<b>4 条旧解码给出的正是 0</b> —— 与崩溃点同一种失效（把下限夹成 0）。</p>
+<h2>★ 根子：x1 的缓存一块补丁都没打</h2>
+<pre>// tools/fwprep/cache.go, selectCodePatches():
+if bytes.HasPrefix(magic, []byte("dyld_v1arm64ex")) {
+    activePatches = nil      // ← Duo 的缓存：所有补丁都不打
+    return
+}</pre>
+<p>上游为「没有 GPU」准备的整套补丁（QuartzCore 走 CPU 渲染器、CAMetalContextCreate 立刻返回 NULL、
+push_surface 的断言、CoreImage 用 SWContext、chronod 的重试预算、PencilKit、PosterBoard …）
+<b>全是按 iPhone 14 缓存的地址写的</b>，而 x1 的布局不同 ⇒ <b>一条也不打</b>。
+⇒ 访客把上游在 iPhone 14 上早已解决过的每一个「没有 GPU」的坑原样踩了一遍。</p>
+<p>内核自己的 <code>restore_metal_compositor()</code>（把 Metal 合成器放回去）也是按 iPhone 14 的地址 ⇒
+对 Duo 失败 ⇒ 日志里那句 <code>the cache's QuartzCore is not the one known: the window server stays on the CPU</code>。</p>
 
-<h2>b83 改的三处</h2>
+<h2>上游早就知道这条崩溃，解法现成</h2>
+<p>上游自己的注释：<i>「Drawn on the CPU … can abort backboardd ("found != slist->end ()", push_surface,
+ogl-context.cpp, under CA::OGL::AsynchronousNode::retain_surface) … Without Core Animation's
+asynchronous layers the path is not taken.</i>」⇒ 解法是 <code>CA_DISABLE_ASYNCHRONOUS=1</code>。</p>
+<p><b>但它没生效</b>：app 只在「它以为访客走 CPU」时设它，而那个「以为」来自宿主 GPU 的选项，
+不是内核的事实 ⇒ <b>b84 让内核来设</b>：内核是唯一知道「访客走 CPU」的人。</p>
+
+<h2>b84 改的</h2>
 <ol>
-<li><b>kernel/slice_ops.h</b>：CSSC 立即数的解码收进这一个文件
-    （<code>cssc_imm_kind</code> / <code>cssc_imm8</code> / <code>cssc_imm_value</code>），
-    <code>cssc_minmax_imm</code> 改成<b>吃整个指令字</b>，解码不会再分叉。</li>
-<li><b>kernel/isa_compat.cpp</b>：改调新接口；顺手把几条<b>伪造的</b>注释编码换成 clang 实测的
-    （<code>smin x4,x5,x6</code> 真的是 <code>0x9ac668a4</code>；寄存器形式的解码本身是对的）。</li>
-<li><b>tests/host/sliceopstest.cpp</b>：宿主测试 55 条 → <b>84 条</b>，新增的 29 条全是
-    「编码字 → 解码 → 值」，每条用的字都出自 clang 实测。</li>
+<li><b>kernel/loader</b>：新增 <code>loader::g_cpu_compositor</code>（窗口服务器走 CPU 时为真）。</li>
+<li><b>kernel/proc.cpp</b>：<code>guest_env()</code> 在它为真时给<b>每个</b>访客程序加
+    <code>CA_DISABLE_ASYNCHRONOUS=1</code>（app 已设过就不重复）。</li>
 </ol>
 
-<h2>还剩什么（下一轮）</h2>
-<ul>
-<li><b>SIGSEGV 是否归零</b>（本轮唯一的硬指标）。</li>
-<li>若归零而访客还没进桌面：日志会指向下一个拦路虎。</li>
-<li>「这张 24 字节一槽的哈希表是谁」—— Swift 侧 <code>ConformanceCacheEntry = {Type, Proto, Witness}</code>
-    正好 24 字节，<b>仍是假设</b>，未证实。</li>
-</ul>
+<h2>下一轮（b85）的那件大事</h2>
+<p><b>给 x1 缓存做一份补丁</b>——按内容找站点，不按地址。已找到一个样板：x1 的
+<code>push_surface</code> 断言在 <b>0x1842da9a4</b>（<code>mov w2, #0x51d</code> = 1309 行 +
+<code>bl __assert_rtn</code>；字符串 "ogl-context.cpp" 在 0x18468c8e2）。
+更省事的路子是让内核在加载缓存后按模式扫自己的那份页，改访客的页副本——那样连固件都不用重装。</p>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b83）</span></a>
-  <a href="IDuo-v0.8-b83.apk"><b>IDuo-v0.8-b83.apk</b><span>APK · 0.9-53-gDUO / 232 · 与 b72–b82 同签名</span></a>
-  <a href="IDuo-v0.8-b82.apk"><b>IDuo-v0.8-b82.apk</b><span>上一版（b82）· 0.9-52-gDUO / 231 · 同签名</span></a>
-  <a href="交接_b83.md"><b>交接_b83.md</b><span>这一版：病根的完整证据链、编码的裁判过程、波及面普查</span></a>
-  <a href="交接_b82.md"><b>交接_b82.md</b><span>上一版：b81 日志判读、查表函数的反汇编</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 30.6/30.7 节 = 这一轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b83.patch"><b>idroid-duo-v0.9-min-b83.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b84）</span></a>
+  <a href="IDuo-v0.8-b84.apk"><b>IDuo-v0.8-b84.apk</b><span>APK · 0.9-54-gDUO / 233 · 与 b72–b83 同签名</span></a>
+  <a href="IDuo-v0.8-b83.apk"><b>IDuo-v0.8-b83.apk</b><span>上一版（b83）· 0.9-53-gDUO / 232 · 同签名</span></a>
+  <a href="交接_b84.md"><b>交接_b84.md</b><span>这一版：SpringBoard 的死因、x1 缓存没打补丁的证据、b85 的做法</span></a>
+  <a href="交接_b83.md"><b>交接_b83.md</b><span>上一版：CSSC 立即数的位域（60 次 SIGSEGV 的根因）</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 30.10/30.11 节 = 这一轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b84.patch"><b>idroid-duo-v0.9-min-b84.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>
   <a href="triage.sh"><b>triage.sh</b><span>日志包自检：包里有什么、关键行在哪</span></a>
