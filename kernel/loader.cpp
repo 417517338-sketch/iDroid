@@ -25,6 +25,7 @@
 #include "memobj.h"
 #include "macho.h"
 #include "path.h"
+#include "secure_indicator.h"
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
@@ -703,6 +704,66 @@ void patch_shared_cache_fast_svc() {
   ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
 }
 
+// CoreAnimation checks the name of a secure indicator layer ("Camera", "Microphone",
+// ...) against a table the platform gives it: the secure indicator assets of the
+// ExclaveOS cryptex. Our root has the directories of those assets but not the assets
+// themselves, so the table is there and empty: every name is "invalid", and
+// SpringBoard, which asks for the camera's indicator at every start, dies of
+// 'CASecureIndicatorLayerInvalidName' (reason: 'Invalid indicator name Camera').
+// The names CA knows are in CA's own code: the branch that is taken when the table is
+// not there at all is a list of four names, each with its type. This rewrites the
+// check in the cache, in this process's copy of its pages: where the table does not
+// know the name, that list is asked as well. The words are found by their shape and
+// not by their address, so a cache whose CA is another one is left as it is.
+void patch_secure_indicator_names() {
+  const uint64_t base = g_cache.base;
+  if (!base) return;
+  uint32_t images[2];  // imagesOffset, imagesCount
+  memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
+  if (images[1] > 20000) return;
+
+  std::vector<std::pair<uint64_t, uint32_t>> patches;
+  for (uint32_t idx = 0; idx < images[1]; ++idx) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
+    const char* name = reinterpret_cast<const char*>(base + info.path_offset);
+    if (strcmp(name, "/System/Library/Frameworks/QuartzCore.framework/QuartzCore") != 0) continue;
+
+    uint32_t mh[8];
+    memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
+    if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) continue;
+    const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
+    for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
+      uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
+      if (len < 8 || len > mh[5] - at) break;
+      if (cmd == 0x19 && len >= 72) {  // LC_SEGMENT_64
+        uint32_t nsects = rd<uint32_t>(cmds + at + 64);
+        for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= len; ++s) {
+          const uint8_t* sect = cmds + at + 72 + s * 80;
+          if (memcmp(sect, "__TEXT", 7) != 0) continue;
+          uint64_t saddr = rd<uint64_t>(sect + 32);
+          uint64_t ssize = rd<uint64_t>(sect + 40);
+          if (ssize < 32 || !vm::range_in_guest(saddr, ssize)) continue;
+          long off = secure_indicator::find(reinterpret_cast<const uint8_t*>(saddr), ssize);
+          if (off < 0) continue;
+          uint64_t site = saddr + off;
+          for (int i = 0; i < 3; ++i)
+            patches.emplace_back(site + i * 4, secure_indicator::kPatched[i]);
+          logf("ikernel: the names of the secure indicators: CA's own list is asked too (at %#llx)",
+               (unsigned long long)site);
+        }
+      }
+      at += len;
+    }
+  }
+  if (patches.empty()) {
+    logf("ikernel: CA's check of the names of the secure indicators is not the one known: "
+         "the table of the platform decides alone");
+    return;
+  }
+  patch_pages_words(patches);
+}
+
 }  // namespace
 
 // The image table the dyld reads as its first act, and the kernel's notifier in it.
@@ -944,6 +1005,7 @@ void map_shared_cache(const char* guest_dir) {
   if (g_cache_cpu_apps) apply_cache_words(host, "idroid-cpu-apps");
   if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();
+  patch_secure_indicator_names();
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
