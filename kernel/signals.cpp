@@ -1543,13 +1543,16 @@ bool pool_layout(PoolLayout& out) {
 void dump_pool_state(const char* tag) {
   PoolLayout lay;
   if (!pool_layout(lay)) return;
-  // The pool object is the one in __data that holds the pool's own memory (at +0x20).
+  // The pool object is the one in __data that holds the allocator (at +0x00): the
+  // Pool of lsl/Allocator.h starts with its allocator, then the block of its own (at
+  // +0x08), the pool before it (+0x10), the last free metadata (+0x18), the memory of
+  // the pool (+0x20 and +0x28), the high water mark (+0x30) and the flags (+0x39, +0x3a).
   uint64_t pool_obj = 0;
   for (uint64_t off = 0; off + 8 <= lay.data_size && off < 0x200; off += 8) {
     uint64_t v = 0;
     if (!read_guest(lay.data + off, &v, 8)) break;
     if (v == lay.alloc) {
-      pool_obj = lay.data + off - 0x20;
+      pool_obj = lay.data + off;
       break;
     }
   }
@@ -1572,12 +1575,11 @@ void dump_pool_state(const char* tag) {
   if (pool_obj) {
     logf("ikernel:   the pool object at %#llx: the allocator %#llx, its own block %#llx, "
          "the previous pool %#llx, the last free metadata %#llx, the memory %#llx+%#llx, "
-         "the high water mark %#llx, the flags %llu %llu %llu",
+         "the high water mark %#llx, the tags %llu, the asan %llu",
          (unsigned long long)pool_obj, (unsigned long long)now[0], (unsigned long long)now[1],
          (unsigned long long)now[2], (unsigned long long)now[3], (unsigned long long)now[4],
          (unsigned long long)now[5], (unsigned long long)now[6],
-         (unsigned long long)(now[7] & 0xff), (unsigned long long)((now[7] >> 8) & 0xff),
-         (unsigned long long)((now[7] >> 16) & 0xff));
+         (unsigned long long)((now[7] >> 8) & 0xff), (unsigned long long)((now[7] >> 16) & 0xff));
   }
   const uint64_t* md = now + (pool_obj ? 8 : 0);
   logf("ikernel:   the first metadata: the previous %#llx (%s), the next %#llx (%s%s)",
@@ -1786,6 +1788,82 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
 }
 
 }  // namespace
+
+// The shared cache's dyld is checked for the tail calls that an old preparation broke.
+// The slice's authentication (the compiler's own name "autibsppc") was written as a RET
+// by the fwprep of before the 17th of December 2026, so every tail call of the guest's
+// code became a return: the dyld's allocator lost the metadata of its blocks that way
+// (the constructor of a new piece of metadata was never called), and every allocation
+// handed out the same memory again. The preparation of today writes it as a NOP, and a
+// return that is followed by a branch is then rare: the dyld on the disk has 7 of them
+// in its 158,000 instructions, and the cache of an old preparation has 418. The count is
+// written down at every boot, so a firmware prepared by an old fwprep is seen at once,
+// and not after a fault in the middle of the allocator.
+bool check_cache_tail_calls() {
+  const uint64_t mh_addr = loader::g_cache.dyld_mh;
+  if (!mh_addr) return false;
+  uint32_t mh[8];
+  if (!read_guest(mh_addr, mh, sizeof mh) || mh[0] != 0xfeedfacf) return false;
+  static uint8_t cmds[1u << 16];
+  const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
+  if (!read_guest(mh_addr + sizeof mh, cmds, size)) return false;
+  // The __text section of the image: the code of the dyld.
+  uint64_t text_addr = 0, text_size = 0;
+  for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
+    uint32_t cmd, len;
+    memcpy(&cmd, cmds + at, 4);
+    memcpy(&len, cmds + at + 4, 4);
+    if (len < 8 || len > size - at) break;
+    if (cmd == 0x19 && len >= 72 && !memcmp(cmds + at + 8, "__TEXT", 7)) {
+      uint32_t nsects = 0;
+      memcpy(&nsects, cmds + at + 64, 4);
+      for (uint32_t i = 0; i < nsects && i < 32; ++i) {
+        if (at + 72 + i * 80 + 80 > size) break;
+        const uint8_t* s = cmds + at + 72 + i * 80;
+        char sect[17] = {0};
+        memcpy(sect, s, 16);
+        if (!strcmp(sect, "__text")) {
+          memcpy(&text_addr, s + 32, 8);
+          memcpy(&text_size, s + 40, 8);
+        }
+      }
+    }
+    at += len;
+  }
+  if (!text_addr || !text_size) return false;
+  // The scan: a RET (0xd65f03c0) whose next word is a branch (B, B.cond or BL).
+  unsigned broken = 0;
+  uint64_t first[4] = {0};
+  uint8_t buf[64 * 1024];
+  uint64_t at = text_addr, left = text_size;
+  uint32_t prev = 0;
+  bool have_prev = false;
+  while (left >= 4) {
+    const size_t want = std::min<size_t>(left, sizeof buf) & ~size_t(3);
+    if (!want) break;
+    if (!read_guest(at, buf, want)) break;
+    for (size_t i = 0; i + 4 <= want; i += 4) {
+      uint32_t w;
+      memcpy(&w, buf + i, 4);
+      if (have_prev && prev == 0xd65f03c0u && (w & 0x7c000000u) == 0x14000000u) {
+        if (broken < 4) first[broken] = at + i - 4;
+        broken++;
+      }
+      prev = w;
+      have_prev = true;
+    }
+    at += want;
+    left -= want;
+  }
+  const bool old = broken > 32;
+  logf("ikernel: the cache's dyld: %u returns are followed by a branch (the dyld on the disk has 7)%s",
+       broken, old ? ": THE CACHE WAS PREPARED BY AN OLD fwprep, its tail calls are broken" : "");
+  if (old) {
+    for (unsigned i = 0; i < broken && i < 4; i++)
+      logf("ikernel:   one of them at %#llx", (unsigned long long)first[i]);
+  }
+  return old;
+}
 
 // The dyld on the disk is written out on request as well: when the guest goes quiet, the
 // place it was at is only a number, and this is what makes it a name.

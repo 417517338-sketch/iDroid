@@ -58,6 +58,8 @@ check("libikernel.so 映射访客的连续时间页", b"the guest's continuous t
 check("libikernel.so 看门狗会说访客安静了", b"the guest has been quiet" in ik)
 check("libikernel.so 认得上一轮留在文件里的 brk", b"a break left in the guest's file" in ik)
 check("libikernel.so 给访客的快路径打点", b"the guest's fast call" in ik)
+check("libikernel.so 看共享缓存的尾调用有没有被改坏", b"returns are followed by a branch" in ik)
+check("libikernel.so 说得出旧 fwprep 准备的缓存", b"THE CACHE WAS PREPARED BY AN OLD fwprep" in ik)
 check("libikernel.so 采样访客在哪里", b"the sampler took" in ik)
 check("libikernel.so 记下分配器的状态", b"the dyld's pool" in ik)
 

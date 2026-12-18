@@ -149,6 +149,9 @@ void probes_before_fork();
 void probes_after_fork();
 void poke_add(uint64_t addr, uint32_t insn);
 void probes_enable(bool on);
+// Checks the shared cache for the tail calls that an old preparation broke: true when the
+// cache was prepared by a fwprep that wrote the slice's authentication as a return.
+bool check_cache_tail_calls();
 bool probes_configured();
 extern uint32_t g_probe_after;
 void probe_tick();  // every trap: arms the probes at the program's 2000th

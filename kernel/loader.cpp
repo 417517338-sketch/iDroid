@@ -922,6 +922,8 @@ void map_shared_cache(const char* guest_dir) {
   closedir(d);
   logf("ikernel: the cache's %d files are mapped, base %#llx", g_cache_files,
        (unsigned long long)g_cache.base);
+  // A cache prepared by an old fwprep has its tail calls broken: it is said at once.
+  check_cache_tail_calls();
   g_cache_metal = needs_metal();
   if (g_cache_metal) {
     // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
