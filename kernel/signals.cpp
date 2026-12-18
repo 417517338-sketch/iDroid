@@ -1203,7 +1203,7 @@ static void log_guest_context(uint64_t pc, const uint64_t* regs) {
   }
   // The pointers that are worth the words around them: the ones the crash is about
   // (the vector the guest pushes an image into is in x23, its neighbour in x21).
-  static const int kPointers[] = {8, 9, 10, 11, 21, 23, 26};
+  static const int kPointers[] = {8, 9, 10, 11, 19, 20, 21, 22, 23, 26};
   for (int r : kPointers) {
     uint64_t addr = regs[r];
     uint64_t w[16];
@@ -1477,6 +1477,67 @@ static void dump_crashing_image(uint64_t pc) {
   }
 }
 
+// The segments of an image of the shared cache, written out: the code of the function that
+// faults, and the data of the structure it walks. A number in the log says nothing about
+// either; the bytes do.
+static void dump_cache_image_segments(uint64_t mh_addr, uint64_t pc, const char* image_path) {
+  if (!mh_addr) return;
+  uint32_t mh[8];
+  if (!read_guest(mh_addr, mh, sizeof mh) || mh[0] != 0xfeedfacf) return;
+  static uint8_t cmds[1u << 16];
+  const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
+  if (!read_guest(mh_addr + sizeof mh, cmds, size)) return;
+  // The files carry the image's own name, so that two images do not write over each other:
+  // "crash-libobjc.A.dylib-TEXT.bin".
+  char tag[96] = {0};
+  const char* slash = strrchr(image_path, '/');
+  snprintf(tag, sizeof tag, "crash-%s", slash ? slash + 1 : image_path);
+  for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
+    uint32_t cmd, len;
+    memcpy(&cmd, cmds + at, 4);
+    memcpy(&len, cmds + at + 4, 4);
+    if (len < 8 || len > size - at) break;
+    if (cmd == 0x19 && len >= 72) {  // LC_SEGMENT_64
+      char name[17] = {0};
+      uint64_t vmaddr, vmsize, filesize;
+      memcpy(name, cmds + at + 8, 16);
+      memcpy(&vmaddr, cmds + at + 24, 8);
+      memcpy(&vmsize, cmds + at + 32, 8);
+      memcpy(&filesize, cmds + at + 48, 8);
+      const bool wanted = strncmp(name, "__TEXT", 6) == 0 || strncmp(name, "__DATA", 6) == 0;
+      if (wanted && filesize && filesize < (64u << 20)) {
+        char path[160];
+        snprintf(path, sizeof path, "%s-%s.bin", tag, name[2] ? name + 2 : "seg");
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
+          logf("  cannot write %s: %s", path, strerror(errno));
+        } else {
+          static uint8_t buf[1u << 20];
+          uint64_t left = filesize, at_addr = vmaddr;
+          while (left) {
+            size_t want = left < sizeof buf ? static_cast<size_t>(left) : sizeof buf;
+            if (!read_guest(at_addr, buf, want)) {
+              logf("  %s: stopped at %#llx", path, (unsigned long long)at_addr);
+              break;
+            }
+            if (write(fd, buf, want) != static_cast<ssize_t>(want)) {
+              logf("  %s: write failed", path);
+              break;
+            }
+            at_addr += want;
+            left -= want;
+          }
+          close(fd);
+          logf("ikernel:   %s: %s at %#llx, %llu bytes%s", path, name, (unsigned long long)vmaddr,
+               (unsigned long long)filesize,
+               pc >= vmaddr && pc < vmaddr + vmsize ? " (the fault is here)" : "");
+        }
+      }
+    }
+    at += len;
+  }
+}
+
 // The dyld's own allocator, seen from the outside. The dyld keeps a pool of memory in
 // a section of its own image (lsl/Allocator.h: the Pool, and the AllocationMetadata that
 // chains the free blocks), and every object the dyld makes for the guest lives in it. A
@@ -1664,7 +1725,7 @@ static void dump_cache_header() {
 // The path of the image of the shared cache the address is in, or nothing: the cache's
 // image list says where every image's code is, and where its path is. A fault in a
 // library of the cache is otherwise only a number, and the number is all the log has.
-static bool cache_image_of(uint64_t pc, char* out, size_t cap) {
+static bool cache_image_of(uint64_t pc, uint64_t* mh_out, char* out, size_t cap) {
   const uint64_t base = loader::g_cache.base;
   if (!base) return false;
   uint32_t images[2];  // imagesOffset, imagesCount
@@ -1695,6 +1756,7 @@ static bool cache_image_of(uint64_t pc, char* out, size_t cap) {
     }
     if (!hi || pc < lo || pc >= hi) continue;
     read_guest_string(base + info.path_offset, out, cap);
+    if (mh_out) *mh_out = info.address;
     return true;
   }
   return false;
@@ -1710,8 +1772,25 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   // says where every image's code is, and where its path is.
   {
     char path[256];
-    if (cache_image_of(m.pc, path, sizeof path))
+    uint64_t mh = 0;
+    if (cache_image_of(m.pc, &mh, path, sizeof path)) {
       logf("ikernel:   the fault is in the cache image %s", path);
+      // Where in the image: the offset from its header is what the symbol table of the
+      // cache is indexed by, so the offset is the number that names the function.
+      logf("ikernel:   the image is at %#llx, the fault is %llu bytes into it",
+           (unsigned long long)mh, (unsigned long long)(m.pc - mh));
+      // Its code and its data, written out: the function that faults is in them, and so is
+      // the structure it walks. A number in the log says nothing about either.
+      dump_cache_image_segments(mh, m.pc, path);
+    }
+    // The structure the faulting code walks is often in another image: the code of one
+    // library, the data of another. Which one says where the structure's fields come from.
+    if (m.regs[19]) {
+      char data_path[256];
+      if (cache_image_of(m.regs[19], nullptr, data_path, sizeof data_path))
+        logf("ikernel:   the structure at %#llx is in the cache image %s",
+             (unsigned long long)m.regs[19], data_path);
+    }
   }
   for (int i = 0; i < 30; i += 4)
     logf("  x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx", i,
@@ -2086,6 +2165,14 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       return;
     }
     case SIGILL:
+      // The word the processor refused, as it is now: the page of the guest's code may be
+      // rewritten in the handling of the trap, and then the word in memory is not the one
+      // that failed. The one that failed is the one the processor had.
+      {
+        uint32_t insn = 0;
+        if (read_guest(pc, &insn, sizeof insn))
+          logf("ikernel:   the instruction at %#llx is %08x", (unsigned long long)pc, insn);
+      }
       if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
       if (emulate_sysreg(uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
