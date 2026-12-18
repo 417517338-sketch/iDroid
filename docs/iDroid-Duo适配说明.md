@@ -3807,6 +3807,9 @@ b78/b79/b80 三轮叫错的三个库（libobjc / libswift_Concurrency / QuartzCo
 ⇒ **写进去的容量，在写与读之间被抹掉了**（或者是 grow 之后的代码又把它写成 0）。
 分清这两条路，要 grow 的完整函数体。
 
+> ★ **b83 已推翻本节的结论，见 30.6：不是写丢了，也不是访客算错，是**我们自己的内核**
+> 把访客的 `umax #0x40` 读成了 `#0`，容量从一开始就是 0。**
+
 ### 30.4 b82 改的三处
 
 1. **崩溃的那个库，整个 __TEXT 都导出来**（≤ 8 MB 的段不再切窗口）：
@@ -3829,3 +3832,65 @@ b78/b79/b80 三轮叫错的三个库（libobjc / libswift_Concurrency / QuartzCo
 | 资料空间 | /iDroid-Duo/ |
 
 ★ 只改内核，**不用重装固件**；签名固定，`adb install -r` 直接覆盖安装。
+### 30.6 ★★ b83：病根是我们自己内核的 CSSC 立即数模拟（b81/b82 的结论在此更正）
+
+b81/b82 说「写进去的容量读回来是 0」，并把可能列成「写丢了」或「写完又被写回 0」。
+**两者都不是。** b83 找到了真正的病根：**我们内核把访客的 `umax w8,w8,#0x40` 模拟成了
+`umax w8,w8,#0`。**
+
+**编码是 clang 说了算**（访客 arm64e.x1 有 FEAT_CSSC，宿主 XRing O3 没有 ⇒ 必须软件模拟）：
+
+| 汇编 | 编码 | kind(bits 20:18) | bits 17:10 | bits 15:10 |
+|---|---|---|---|---|
+| `umax w8, w8, #0x40` | 0x11c50108 | 1 (umax) | **0x40 = 64** | 0x00 |
+| `smax w8, w8, #-1` | 0x11c3fd08 | 0 (smax) | 0xff = -1 | 0x3f |
+| `smax w8, w8, #-0x80` | 0x11c20108 | 0 (smax) | 0x80 = -128 | 0x00 |
+| `umax w8, w8, #0xff` | 0x11c7fd08 | 1 (umax) | 0xff = 255 | 0x3f |
+| `umin w8, w8, #0x03` | 0x11cc0d08 | 3 (umin) | 0x03 | 0x03 |
+
+（`clang --target=aarch64-linux-android -march=armv8.7-a+cssc` + `llvm-objdump -d`；
+宿主视角 `llvm-objdump --mattr=-cssc` 全是 `<unknown>` ⇒ 一定走我们的软件模拟。）
+
+立即数字段是 **8 位**（bits 17:10），smax/smin 符号扩展、umax/umin 零扩展；
+而 `kernel/isa_compat.cpp` 读的是 **bits 15:10（6 位）** —— 6 位装不下 64。
+
+**故障链**（grow 在 0x181cf83f0，b81 日志导出的原话）：
+
+    0x181cf8428  add  w8, w8, #0x1        ← 向上取整到 2 的幂
+    0x181cf842c  umax w8, w8, #0x40       ← ★★★ 容量下限 64（0x11c50108）
+    0x181cf8430  str  w8, [x0, #0x10]     ← ★★ 容量写在这里
+
+访客要的新容量是 0 ⇒ `sub w8,w1,#1` 得 0xffffffff ⇒ 摊开位后 `add #1` **回绕成 0**
+⇒ **`umax #0x40` 就是那道保险**（把它抬回 64）。我们读成 `#0` ⇒ 保险丝被剪 ⇒ 容量 0
+⇒ 掩码 0xffffffff ⇒ 槽地址飞出约 100 GB ⇒ 60 次 SIGSEGV。
+
+**b81 的算术证明仍然成立**（fault == 基址 + 索引×24，56/56 逐位相等），只是「容量为什么是 0」
+的答案换了一个：不是被抹掉，而是**写入的值本来就是 0**。
+
+**波及面**（普查 b81 日志包里的访客 __TEXT，脚本 `work/x1/census83b.py`）：
+访客代码里 **135 条** CSSC 立即数指令，**8 条**被旧解码读错（QuartzCore 7 + dyld 1），
+其中 **4 条旧解码给出的正是 0** —— 与崩溃点同一种失效。
+
+**b83 改的三处**：
+
+1. `kernel/slice_ops.h`：解码收进一处（`cssc_imm_kind` / `cssc_imm8` / `cssc_imm_value`），
+   `cssc_minmax_imm` 改成吃整个指令字；
+2. `kernel/isa_compat.cpp`：改调新接口；顺手把 `slice_ops.h` 里几条**伪造的**注释编码换成
+   clang 实测的（`smin x4,x5,x6` 真的是 `0x9ac668a4`；寄存器形式的解码本身是对的）；
+3. `tests/host/sliceopstest.cpp`：宿主测试 55 条 → **84 条**（新增 29 条全是「编码字 → 解码 → 值」）。
+
+★ 只改内核，**不用重装固件**。
+
+### 30.7 b83 的交付
+
+| 东西 | 值 |
+|---|---|
+| 版本名 / 版本号 | 0.9-53-gDUO / 232 |
+| APK | `IDuo-v0.8-b83.apk`，md5 `e183bbd85b909f6df895c77850f7ca12`，26,711,699 字节 |
+| 补丁 | `idroid-duo-v0.9-min-b83.patch`（基线 upstream v0.9 = aece28c） |
+| 仓库提交 | `b80e04a`（b83 内核改动） |
+| 固定下载地址 | https://www.chsrus.com/iDroid-Duo/IDuo-latest.apk |
+| 资料空间 | /iDroid-Duo/ |
+
+★ 只改内核，**不用重装固件**；签名固定，`adb install -r` 直接覆盖安装。
+★ 本轮的硬指标：SIGSEGV 从 60 降到 **0**。
