@@ -2816,6 +2816,7 @@ app 会收集「名字以 `dyld-` 开头、以 `.bin` 结尾」的文件 ⇒ 它
 | `0xda00_2xxx` / `0x5a00_2xxx`（op 8..15） | 减法（带移位） | `0xCB000000`/`0x4B000000` | 同上 |
 | `0x9b60_xxxx` / `0x1b60_xxxx` | 融合乘加（`maddpt`） | `0x9B000000`/`0x1B000000`（加数→bits14:10） | 同上（b30/b31 修正 ✓） |
 | `0x9b62_xxxx` / `0x1b62_xxxx`（bit15 = 减） | 融合乘减（`msubpt`） | `0x9B200000`/`0x1B200000` | 同上（**b31 补上：b30 之前整族漏改写也漏模拟 ⇒ SIGILL**） |
+| `0x5ac0_18xx`–`0x5ac0_20xx` / `0xdac0_18xx`–`0xdac0_20xx`（op 6..8，bit 16 = 0） | FEAT_CSSC 的 `ctz`/`cnt`/`abs` | 无单指令等价物 → 内核软件模拟 | 仅 `kernel/isa_compat.cpp`（`kernel/slice_ops.h`，b74） |
 | `0x1ac0_xxxx` / `0x1ad0_xxxx` | 未知（未定性，暂不改） | — | — |
 
 ## 21. b69：访客的时钟页 —— 首启静默的判读与修复
@@ -2985,3 +2986,109 @@ b66 把这两族都写成「跳到同一落点的普通 B」，理由是「它�
    判语义要看上下文（它在函数尾部吗？后面是分支吗？）加助记符。
 2. **验证脚本要验语义，不能只验一致性**。「我们的实现和 objdump 一致」不等于「我们实现对了」。
 3. 采样器给出的热点地址，先定名、再看它在函数的哪个位置，往往一眼就是答案。
+
+## 23. b74：FEAT_CSSC 的三条一源指令（`ctz` / `cnt` / `abs`）
+
+### 23.1 现象：访客第一次发出真实系统调用，然后死在一条没人实现的指令上
+
+b73（`0.9-43-gDUO`）是第一个让访客**发出真实系统调用**的版本：
+
+```
+ikernel: call 0: thread_selfid(0, 0x6, 0x16ffff6bf)
+ikernel: call 1: crossarch_trap(0, 0, 0)
+ikernel: call 3: fsgetpath(0x16ffff8f8, 0x400, 0x16ffff7c8)
+ikernel: call 4: shared_region_check_np(0x16ffff8e8, 0x16ffff8e8, 0x16ffff8d8)
+ikernel:   the cache's magic: dyld_v1arm64ex1
+ikernel:   sharedRegionStart 0x180000000 dynamicDataOffset 0x1873a4000
+ikernel: vm_allocate: 0x100000000+131072 flags 0x3c000001 mask 0x3fff -> ok at 0x100000000
+ikernel: call 5: getpid(0, 0x3, 0x1c40fd0)
+ikernel: guest illegal instruction (/sbin/launchd pid 1): signal 4 code 1 pc 0x10401aefc
+  insns @0x10401aefc: 5ac01aaa 321c014a aa1403f1 f8408e30 f2f71e71 dac11e30 f9000a89 38286a0a
+```
+
+`pc 0x10401aefc` = 磁盘 dyld 的 `0x1aefc`，指令字 `0x5ac01aaa`。
+用磁盘 dyld 的符号表（4686 个符号）定名：`_GLOBAL__N_1::emitPlistEncodedIntegerEx`
+（property-list 的整数编码器）。llvm-objdump 给这条指令的名字是 **`ctz w10, w21`**。
+
+### 23.2 这是什么：Armv8.7-A 的 FEAT_CSSC
+
+一源空间（Data Processing (1 source)）在 x1 里有两套，op 编号在 bits 15:10：
+
+| 空间 | 说明 |
+| --- | --- |
+| `0x5ac0_xxxx` | 32 位一源：`rbit`(op0) `rev16`(op1) `rev`(op2) `clz`(op4) `cls`(op5) **`ctz`(op6) `cnt`(op7) `abs`(op8)** |
+| `0xdac0_xxxx`（bit 16 = 0） | 64 位一源：同样的 op 编号，其中 op2 = `rev32`、op3 = `rev`（整 8 字节翻转） |
+| `0xdac1_xxxx`（bit 16 = 1） | 同一个 64 位空间的另一半：PAC/AUT/XPAC 族（`pacia` op0、`autda` op6、`autdb` op7 …） |
+
+`ctz` / `cnt` / `abs` 是 **Armv8.7-A 的 FEAT_CSSC**（Common Short Sequence Compression）加的。
+宿主（小米 18 Fold，ARMv8.2/8.3）没有这个特性 ⇒ 执行到就是 SIGILL ⇒ 访客当场死。
+其余 op（`rbit`/`rev16`/`rev`/`rev32`/`clz`/`cls`）是**基础 A64**，宿主自己会跑。
+
+定性方法（可复现）：用 NDK 的 clang 汇编，汇编器直接点名了它要哪个特性：
+
+```
+$ clang --target=aarch64-linux-gnu -c t.s -o t.o
+t.s:2:1: error: instruction requires: cssc
+ctz w0, w1
+^
+```
+
+★ **掩码必须带上 bit 16**：`0xdac1_xxxx`（PAC 族）与 `0xdac0_xxxx`（一源族）op 编号相同。
+若用 `w & 0xffe0fc00`（把 bit 16 抹掉），PAC 的 `autda`(op6)、`autdb`(op7) 会被当成 `ctz`/`cnt` 去做 ——
+**语义全错且不报错**。正确的掩码是 `w & 0xffe1fc00`。
+
+### 23.3 语义不是猜的，是访客自己的代码给的
+
+崩溃点前后的访客代码（`emitPlistEncodedIntegerEx`）：
+
+```
+1aeb8: mov  w21, #1
+1aebc: ubfiz x9, w21, #3, #5      ; x9 = w21 * 8
+1aec0: lsr   x9, x8, x9           ; 右移 w21*8 位
+1aec4: cbz   x9, 1aee0
+1aec8: and   w9, w21, #0xff
+1aecc: lsl   w10, w21, #1         ; w21 每轮翻倍（1,2,4,8）
+1aed0: mov   x21, x10
+1aed4: cmp   w9, #4
+1aed8: b.lo  1aebc
+1aefc: ctz   w10, w21             ; ← 崩溃处
+1af00: orr   w10, w10, #0x10      ; 类型 0x10 = 二进制 plist 的整数
+1af18: strb  w10, [x16, x8]
+```
+
+⇒ `ctz` = **数尾部零的个数**：整数的字节数就是它的尾部零个数（1/2/4/8 字节 ⇒ 0/1/2/3），
+再或上 `0x10`（二进制 plist 的整数标记）写出去。日志里 `w21 = 1` ⇒ `ctz(1) = 0` ⇒ 写 `0x10` ✓。
+
+64 位那两条也用同样办法定性：
+
+- `0xdac00c63`（op3，`rev x3,x3`）出现在 `_memcmp` 与 `ByteStream::push_back<unsigned long>`：
+  dyld 的 ByteStream 是**大端**的 ⇒ op3 = **整 8 字节翻转**（不是按 32 位半分翻转）。
+- `0xdac01063`（op4，`clz x3,x3`）紧接着 `and x3, x3, #~7`：`clz(0) = 64` ✓。
+
+### 23.4 b74 的改动
+
+- 新增 `kernel/slice_ops.h`：两条一源空间的解码（空间/op/源/结果）与三条指令的语义（32 位与 64 位）。
+- `kernel/isa_compat.cpp`：命中即软件模拟（32 位结果零扩展写入 `Xd`，`rn = 31` 按 0 取），
+  并把两个一源空间加进 `slice_family()` —— 以后再遇到没实现的一源指令，会**记日志并跳过**，
+  而不是让访客直接死。
+- 新增 `tests/host/sliceopstest.cpp`：解码（用访客 dyld 里真实的指令字）与语义边界，
+  登记进 `scripts/test-host.sh`（宿主测试全绿）。
+
+### 23.5 磁盘 dyld 里的分布（下一轮的参考）
+
+| 空间 | 磁盘 dyld 里的指令 |
+| --- | --- |
+| `0x5ac0_xxxx`（32 位一源） | `rev` 21、`rev16` 2、**`ctz` 3** |
+| `0xdac0_xxxx`（64 位一源） | `rev` 10、`clz` 1、**`ctz` 1**、**`abs` 1** |
+| `0xdac1_xxxx`（PAC 族） | `pacibsppc` 2140、`pacia` 644、`autdb` 659、`pacda` 488、`pacdb` 126 … |
+
+共享缓存里还有 4776 个映像，`ctz`/`cnt`/`abs` 的数量只会更多 ⇒ 这三条**必须**软件模拟，
+不能指望宿主能跑。
+
+### 23.6 教训
+
+1. **宿主不支持的指令要先分类再实现**：一源空间里既有基础 A64（宿主自跑），也有 FEAT_CSSC（宿主没有），
+   按「空间 + op」分开处理，别整族拦下。
+2. **掩码要精确到能分开同空间的两族**：`0xdac0` 与 `0xdac1` 只差 bit 16。
+3. **语义从访客自己的代码里读**：plist 编码器那几行把 `ctz` 的含义说清楚了；
+   大端 ByteStream 把 64 位 `rev` 的两种可能区分开了。
