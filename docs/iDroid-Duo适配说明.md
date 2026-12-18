@@ -2817,3 +2817,110 @@ app 会收集「名字以 `dyld-` 开头、以 `.bin` 结尾」的文件 ⇒ 它
 | `0x9b60_xxxx` / `0x1b60_xxxx` | 融合乘加（`maddpt`） | `0x9B000000`/`0x1B000000`（加数→bits14:10） | 同上（b30/b31 修正 ✓） |
 | `0x9b62_xxxx` / `0x1b62_xxxx`（bit15 = 减） | 融合乘减（`msubpt`） | `0x9B200000`/`0x1B200000` | 同上（**b31 补上：b30 之前整族漏改写也漏模拟 ⇒ SIGILL**） |
 | `0x1ac0_xxxx` / `0x1ad0_xxxx` | 未知（未定性，暂不改） | — | — |
+
+## 21. b69：访客的时钟页 —— 首启静默的判读与修复
+
+### 21.1 现象
+
+b67（首次启动那一轮）的内核日志里，访客**一个系统调用都没有**：
+
+- b67 版本的 bsd.cpp 里本来就有「把访客的前 400 次调用逐条写下来」的日志（3a33256 那个提交，
+  早在 b67 之前），而 boot1 的 ikernel.log 里**一条都没有**；
+- b63–b66 那几轮没有收集 ikernel.log（只有 logcat），所以当时看不出来。
+
+⇒ 访客死在 dyld 入口之后、第一个系统调用之前。磁盘 dyld 的入口探针命中过
+（probe 0x1040059a0，tid 10201），之后的探针一个都没命中。
+
+### 21.2 硬证据：对这版固件的 /usr/lib/dyld 反汇编（地址用编译器裁决）
+
+访客卷里的 /usr/lib/dyld 是 MH_DYLINKER（arm64e，cputype 12，caps PAC00），1,429,936 字节，
+入口 0x1040059a0。反汇编（llvm-objdump -d --arch-name=arm64）得到：
+
+    __dyld_start (0x59a0):
+        mov  x0, sp
+        and  sp, x0, #0xfffffffffffffff0
+        mov  x29, #0
+        mov  x30, #0
+        b    0x3b78 <start>
+
+    start (0x3b78)   ; start(KernelArgs*, prevDyldMH, dyldSharedCache, launchTimestamp)
+        pacibsppc
+        ... 保存 x0..x3 ...
+        cbnz x3, 0x3bc0        ; launchTimestamp != 0 就跳过取时钟
+        bl   _mach_continuous_time
+        ...
+        bl   kdebug_trace_dyld_marker   ; 第一个系统调用
+
+    _mach_absolute_time (0xdd68)      ; dyld 自己的副本
+        movk x3, #0xc088 ; movk x3, #0xffff, lsl #16 ; movk x3, #0xf, lsl #32 ; movk x3, #0, lsl #48
+        ;   ⇒ x3 = 0x0000_0FFF_FFFF_C088 = 0x0FFFFFC000 + 0x88 = 我们的 commpage + 0x88
+        ldrb w2, [x3, #8]              ; commpage + 0x90：这一字节说时钟从哪儿来
+        cmp  w2, #0 -> 0xddec          ;   0：问内核（svc #0x80, x16 = -3）
+        cmp  w2, #2 -> 0xddb4          ;   2：CNTPCTSS_EL0
+        cmp  w2, #3 -> 0xddd0          ;   3：S3_4_C15_C10_6
+        否则：CNTPCT_EL0，且 [x3] 这个字读两遍相等才算数
+
+    _mach_continuous_time (0x59bc)
+        mov x19, #0xfffff0000 ; movk x19, #0xc098   ; x19 = 0x0000_C098_FFFF_0000
+        ldurb w8, [x19, #-7]         ; 0 = 时间基在内存里
+        ldurb w8, [x19, #-8]         ; 2 = CNTPCT_EL0，3 = CNTPCTSS_EL0
+        ldr x8, [x19]                ; 读时间基
+        bl  _mach_absolute_time
+        ldr x8, [x19]                ; 再读一次
+        cmp  x8, x9 ; b.ne 回去重读  ; ← 两次不相等就一直转
+
+★ 两条 movz/movk 的编码用编译器核对过（clang 汇编同样的一句，字节一字不差）：
+0xb2704ff3 = mov x19, #0xfffff0000、0xf2981313 = movk x19, #0xc098；
+0xf2981103 / 0xf2bfffe3 / 0xf2c001e3 / 0xf2e00003 = 那四条 movk x3。
+
+### 21.3 结论
+
+1. 访客的**绝对时间**读的就是**我们自己的 commpage**（偏移 0x88 的时间基字、0x90 的那个字节）——
+   我们在 commpage.cpp 里早就填好了（0x88 = 时间基，0x90 = USER_TIMEBASE_SPEC/NONE）⇒ 这条本来就不缺，
+   b65 那轮访客能走过 mach_absolute_time 也印证了这一点。
+2. 访客的**连续时间**读的是 **0xC098FFFF0000**（212 TB，52 位地址空间里的地方），
+   **我们从来没有映射过它**。那页上的字如果一直在动，_mach_continuous_time 就会**原地死循环**：
+   不崩、不说话、零系统调用 —— 与 b67 完全吻合。
+   （b65 那轮访客走到了 shared_region_check_np，说明当时那一页是读得到的，只是内容没留下。）
+3. 我们的 execve 把 x0..x7 全置零（threads::GuestRegs r{}），所以 **launchTimestamp = 0**，
+   dyld 一定会在第一个系统调用之前调用 mach_continuous_time()。
+
+### 21.4 b69 的做法（kernel/sharedpages.cpp）
+
+启动时（vm::reserve_all 之后）：
+
+- 看一眼 commpage 的 0x88/0x90 是什么（访客会读到的东西），写进日志；
+- 看连续时间页在不在、里面是什么（标志两个字节、那个字），并把宿主在那附近的映射也打出来；
+- 只有「标志是我们能用的、而且那个字是静止的」才保留那页；否则换成我们自己的：
+  映射两页（标志在下一页），-7 = 0（时间基在内存里）、-8 = 2、+0 的字恒为 0（不动）、+0x10 的基址 0
+  ⇒ 访客的连续时间 == 绝对时间，单位一致，**读两遍立刻相等，不会循环**。
+
+★ 另外：execve 现在把**启动时间戳**放进第四个寄存器（XNU 也这么做）。
+x3 = 0 的意思是「没人告诉我」，dyld 就会在自己的启动最前面去问内核要时钟——现在它不用问了。
+
+### 21.5 顺带修掉的：软件兜底路径上的新分支
+
+b66 把 0xf3a0/0x5520 的**静态改写**改对了（同一落点的普通 B），但 isa_compat.cpp 里
+**页没改写成功时走的软件兜底**还写着「跳到 x30」（= 返回）⇒ 与 b63 的老病根同源。
+现在软件路径也算同一个落点：pc + 4 - 4 * ((insn >> 5) & 0x7ff)。
+
+### 21.6 访客的看门狗（kernel/watchdog.cpp）
+
+- trap.cpp：所有 trap（BSD + Mach）计数，记下最后一个 trap 的名字与它发生时的 pc；
+  时钟的 trap 单独计数（只读时钟不算干活）。
+- 看门狗每 2 秒查一次：计数在动就每 15 秒写一行状态；**不动超过 8 秒**就写
+  「访客安静了 N 秒：最后一个 trap 是 X，在 pc Y，这个线程用了 Z ms CPU」，
+  并把磁盘上的 dyld 整个转储出来（dyld-disk-*.bin），pc 可用 scripts/x1/symbols.py 命名成函数。
+
+### 21.7 装机前先重装固件：上一轮留在访客文件里的 brk
+
+b64–b67 的探针是**写进访客的文件**里的（磁盘上的 /usr/lib/dyld、共享缓存里的 dyld），
+那些 brk（0xD420FA00 / 0xD420FA20）留到了现在。b68 起探针默认不装 ⇒ 内核不再登记它们
+⇒ 访客执行到那些地方会收到**没有登记的 SIGTRAP**。
+
+b69 的内核认得这两种 brk，崩溃报告会写「a break left in the guest's file by an earlier build」。
+重装固件就会干净：system 卷每次都重新解包（system took 52s），cryptex 也每次都重新解包
+（cryptex took 22–30s，共享缓存在 cryptex 里）⇒ 两个文件都回到原样；数据卷不动（data took 144ms）。
+
+★ 这也是「探针污染被诊断的对象」的最后一课：探针写在文件里，探针关掉之后**陷阱还在**，
+所以关探针不等于洗干净现场 ⇒ 干净现场要靠重装固件。
