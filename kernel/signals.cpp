@@ -1232,9 +1232,11 @@ static void log_call_before(uint64_t lr) {
   const uint64_t target = lr + static_cast<uint64_t>(imm);
   logf("ikernel: the call before the fault: %08x at %#llx -> %#llx", insn,
        (unsigned long long)(lr - 4), (unsigned long long)target);
-  uint32_t code[32];
+  // The code of the function the guest called last: 512 bytes of it, so that a whole
+  // small function is in the log and not only its first words.
+  uint32_t code[128];
   if (read_guest(target, code, sizeof code)) {
-    for (int i = 0; i < 32; i += 8)
+    for (int i = 0; i < 128; i += 8)
       logf("ikernel:   the code at %#llx: %08x %08x %08x %08x %08x %08x %08x %08x",
            (unsigned long long)(target + i * 4), code[i], code[i + 1], code[i + 2],
            code[i + 3], code[i + 4], code[i + 5], code[i + 6], code[i + 7]);
@@ -1546,11 +1548,13 @@ static void dump_cache_image_segments(uint64_t mh_addr, uint64_t addr, const cha
     // The address has to be in the part of the segment that holds code or data: the rest
     // of it is zero fill, and there is nothing to write out there.
     const bool in_file = addr >= s.vmaddr && addr < s.vmaddr + s.filesize;
-    // The text of a big library is not written out whole: only the part around the
-    // address is, and the name of the file says that it is a part.
+    // A very big segment is not written out whole: only the part around the address is,
+    // and the name of the file says that it is a part. The text of a library that is
+    // megabytes big is written out whole: the function that faults and the function it
+    // called are both in it, and they are what the log is about.
     uint64_t start = s.vmaddr, end = s.vmaddr + s.filesize;
-    if (s.filesize > (4u << 20) && in_file) {
-      const uint64_t around = 0x8000;
+    if (s.filesize > (8u << 20) && in_file) {
+      const uint64_t around = 0x10000;
       start = addr > around && addr - around > s.vmaddr ? addr - around : s.vmaddr;
       end = addr + around < s.vmaddr + s.filesize ? addr + around : s.vmaddr + s.filesize;
     }
@@ -1991,10 +1995,10 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
       }
       // The bytes of the structure itself, and of the table it points at: what the
       // guest's own code walks is in them.
-      dump_guest_bytes(m.regs[19], 0x100, "crash-struct.bin");
+      dump_guest_bytes(m.regs[19], 0x1000, "crash-struct.bin");
       uint64_t table = 0;
       if (read_guest(m.regs[19], &table, 8) && table)
-        dump_guest_bytes(table, 0x400, "crash-table.bin");
+        dump_guest_bytes(table, 0x1000, "crash-table.bin");
     }
   }
   for (int i = 0; i < 30; i += 4)
