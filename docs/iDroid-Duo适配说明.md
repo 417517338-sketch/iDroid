@@ -3092,3 +3092,159 @@ ctz w0, w1
 2. **掩码要精确到能分开同空间的两族**：`0xdac0` 与 `0xdac1` 只差 bit 16。
 3. **语义从访客自己的代码里读**：plist 编码器那几行把 `ctz` 的含义说清楚了；
    大端 ByteStream 把 64 位 `rev` 的两种可能区分开了。
+
+---
+
+## 24. b74 的日志判读：缓存里的 dyld 就是磁盘上那一份（2026-12-18）
+
+### 24.1 一条可复用的结论
+
+b74 的崩溃点在**共享缓存里的 dyld**（0x1804c8950），而磁盘上的 /usr/lib/dyld 带**完整符号表**（4686 个符号）。
+此前一直以为两者是不同构建、偏移不能套用。逐字节比对后否定了这个假设：
+
+| 比对项 | 结果 |
+| --- | --- |
+| __text 段长度 | 两边都是 0x9a4b0（631,984 字节） |
+| 反汇编出的指令条数 | 两边都是 157,952 条 |
+| FEAT_CSSC 指令的相对位置 | 逐条对应（如 umin 在两边都是 +0x4c18c） |
+| __text 里不同的字节 | 36,104 个，**全部**落在两类里：fwprep 改写的 PAC 族（PAC/AUT 2202、RET(sppc) 1179、BRAA 637、AUTBSPPC 305）与 ADRP 重定位（1961 + 其配对的 ADD 立即数） |
+
+也就是说：**缓存里的 dyld 与磁盘上的 dyld 是同一份构建**，缓存那份只是被 fwprep 把 PAC 指令改写成了普通形式、
+并按缓存自己的段布局重做了重定位。
+
+⇒ **缓存里的地址可以直接用磁盘 dyld 的符号表定名**：
+
+~~~bash
+python3 scripts/x1/symbols.py <dyld-disk-file.bin> 0x1804c8950 --cache 0x18047d000
+# 0x4b950  __ZN3lsl6VectorI15dyld_image_infoE9push_backERKS1_  (+0x5c)
+~~~
+
+映射关系：缓存地址 − 0x18047d000（缓存 __TEXT 段首址）= 磁盘 dyld 文件里的 vmaddr。
+（b75 已把 --cache 加进 scripts/x1/symbols.py。）
+
+### 24.2 崩溃点（全部有证据）
+
+~~~
+pc 0x1804c8950  lr 0x1804c8924  fault 0x10   x9 = 0
+0x1804c8950: f9000928  str x8, [x9, #0x10]
+~~~
+
+用磁盘符号表定名：
+
+| 缓存地址 | 磁盘 vmaddr | 是什么 |
+| --- | --- | --- |
+| 0x1804c88f4 | 0x4b8f4 | lsl::Vector<dyld_image_info>::push_back |
+| 0x1804c7aa0 | 0x4aaa0 | lsl::Vector<dyld_image_info>::reserve |
+| 0x180487f90 | 0xaf90 | lsl::Allocator::Pool::aligned_alloc_best_fit |
+| 0x180487d60 | 0x9d60 | lsl::Allocator::Pool::aligned_alloc |
+| 0x180486d54 | 0x9354 | lsl::Allocator::AllocationMetadata::reserve |
+| 0x180486b80 | 0x9b80 | lsl::Allocator::AllocationMetadata::AllocationMetadata |
+
+lsl::Vector<T> 的布局（从 reserve/reserveExact 的代码读出）：
+
+~~~
++0x00  分配器（带认证的指针）    +0x08  缓冲区（带认证的指针）
++0x10  元素个数                   +0x18  容量
++0x20  计数器（32 位）
+~~~
+
+崩溃时的向量对象（0x1edc2c1c0）：缓冲区 = 0、个数 = 1（push_back 刚加的）、容量 = 0x39aa443。
+reserve(1) 的第一句就是 ldr x8,[x0,#0x18]; cmp x1,x8; b.ls ret ⇒ **容量 ≥ 1 就直接返回，不分配缓冲区**
+⇒ push_back 往 NULL + 0x10 写 ⇒ SIGSEGV（fault 0x10）。
+
+⇒ **问题不是「分配失败」，而是「容量是垃圾值 0x39aa443」**（0x39aa443 ≈ mach_absolute_time 的形状）。
+
+### 24.3 访客的分配器长什么样（Apple 开源 lsl/Allocator.h）
+
+访客的 lsl::Allocator 在 dyld 镜像的 __TPRO_CONST 段里：
+
+~~~
+__TPRO_CONST.__data        0xc8000  (0xe1 字节)    ← __stack_chk_guard / sPoolBuffer / sAllocatorBuffer / __MergedGlobals
+__TPRO_CONST.__allocator   0xc80f0  (0x20000 字节) ← lsl::sPoolBytes：池的静态内存
+~~~
+
+Apple 开源 lsl/Allocator.h 里的结构（与反汇编逐字段对上）：
+
+~~~cpp
+struct AllocationMetadata {
+  uint64_t _prev;  // 低位 1 = 前一个不是元数据而是池；否则是上一个元数据的地址
+  uint64_t _next;  // 低位 1 = 本元数据与下一个之间的空间【已用】；0 = 空闲；bit1 = 池里最后一个
+  // 数据从 +0x10 开始
+};
+struct Pool {
+  Allocator*          _allocator;        // +0x00
+  void*               _ownBlock;         // +0x08（池自己那 64 字节）
+  Pool*               _prevPool;         // +0x10
+  AllocationMetadata* _lastFreeMetadata; // +0x18
+  Buffer              _poolBuffer;       // +0x20 地址 / +0x28 大小
+  void*               _highWaterMark;    // +0x30
+  bool                _vmAllocated;      // +0x38
+  bool                _tproEnabled;      // +0x39
+  bool                _asanEnabled;      // +0x3a
+};
+~~~
+
+池的构造函数（Pool::Pool(...)）会：把第一个元数据写成 {池|1, 池尾|2}，然后**自己从池里分配 64 字节**
+（bl Pool::aligned_alloc(16, 64)），并把结果放在池对象的 +0x08。
+
+### 24.4 现场说明了什么
+
+运行时的 __TPRO_CONST（0x1edc2c0c0 起）：
+
+~~~
++0x010  0x1edc2c110   sPoolBuffer._allocator = &sAllocatorBuffer
++0x018  0x1edc2c1c0   sPoolBuffer._ownBlock  ← 池自己那 64 字节
++0x028  0x1edc2c1b0   sPoolBuffer._lastFreeMetadata = 池首元数据
++0x030  0x1edc2c1b0   sPoolBuffer._poolBuffer.address
++0x038  0x20000       sPoolBuffer._poolBuffer.size
++0x050  0x1edc2c0d0   sAllocatorBuffer._firstPool = 池
++0x060  0xd0          sAllocatorBuffer._allocatedBytes = 208
++0x080  0x1           __MergedGlobals：MTE 标志位
++0x0f0  0x1edc2c0d1   池首元数据._prev = 池|1
++0x0f8  0x1edc4c1b2   池首元数据._next = 池尾|2   ← 即「整块空闲，且是最后一个元数据」
++0x100  0x1edc2c110   向量对象 +0x00（分配器）
++0x108  0             向量对象 +0x08（缓冲区 = NULL）
++0x110  1             向量对象 +0x10（个数）
++0x118  0x39aa443     向量对象 +0x18（容量，垃圾）
++0x120  0x1edfb6603   向量对象 +0x20（计数器，也是垃圾）
+~~~
+
+三件事同时成立：
+
+1. **池首元数据还是它刚建立时的样子**（_next 低位 0 = 空闲、bit1 = 池尾）⇒
+   池自己那次 64 字节分配**没有把元数据推进**（AllocationMetadata::reserve → 构造函数里那句
+   str x8,[x1,#0x8]（旧元数据的 _next = 新元数据|已用）**没有执行**）。
+2. **池对象 +0x08 = 0x1edc2c1c0**，正是池自己那 64 字节。
+3. **崩溃的向量对象也在 0x1edc2c1c0** ⇒ 同一块内存被发了两次：池自己用过，向量又拿到。
+
+⇒ 因果链：**自由链没有推进 ⇒ 第二次分配拿到与第一次相同的地址 ⇒ 向量对象压在池自己的元数据块上
+⇒ 向量的字段被别人的数据改写（容量变成时间戳形状的 0x39aa443、计数器变成 0x1edfb6603）
+⇒ reserve(1) 认为容量够用而不分配 ⇒ 往 NULL+0x10 写 ⇒ SIGSEGV。**
+
+### 24.5 已经排除的假设（都有证据，不是猜）
+
+| 假设 | 结论 |
+| --- | --- |
+| fwprep 把 addpt 改写错了 | **排除**。缓存里 addpt x9,x16,x8,lsl #3 被改成 add x9,x16,x8,lsl #3（0x8b080e09），逐字段正确 |
+| 内核漏掉了某条 slice 指令（被静默跳过） | **排除**。b74 日志里「an instruction of the slice that is not implemented」出现 **0** 次 |
+| MTE 那条路（IRG/STG）把指针搞坏了 | **排除**（本轮）。池的 _tproEnabled（+0x39）在运行时是 **0** ⇒ irg/stg 那两条路根本没走 |
+| 缓存 dyld 与磁盘 dyld 是不同构建 | **排除**。见 24.1 |
+| CSSC 比较选择改了标志位 ⇒ 分支走错 | **排除**（对这两份 dyld）。全量扫描 80 条 CSSC 指令：「读标志的分支出现在写标志的指令之前」的情形只有两处，都是误报（一处是 ands 本身就写标志，一处是跨了函数边界）。但**这个实现错误本身是真的**（见 24.6） |
+
+### 24.6 b75 的改动
+
+1. **FEAT_CSSC 的比较选择不再改标志位**（kernel/isa_compat.cpp + kernel/slice_ops.h）。
+   规范原话：Armv8.7-A 的 FEAT_CSSC ——「the CSSC instructions do not mutate flags」。
+   编译器恰恰是因为它们不改标志，才把它们发在「前面的 compare 的标志必须保住」的地方。
+   语义（min/max 的四种）搬进 kernel/slice_ops.h，宿主测试能直接验（tests/host/sliceopstest.cpp）。
+2. **分配器的状态被记下来**（kernel/signals.cpp）：每次访客进内核，若 lsl 池的状态变了，就写下
+   池对象、首个元数据（_prev/_next 及其标志位的含义）与池发出的第一块内存。
+   ⇒ 下一轮日志里能直接看到**元数据第一次没推进的那一刻**，而不只是崩溃时的样子。
+3. **scripts/x1/symbols.py --cache <slide>**：用磁盘 dyld 的符号表给缓存里的地址定名。
+
+### 24.7 下一轮要找的
+
+* 池状态变化的序列里，**第一次变化**是什么：Pool::Pool 建立池时的那次 64 字节分配有没有推进元数据？
+* 若「池建立后元数据就没动过」⇒ 找 Pool::aligned_alloc 里走的是哪条路
+  （aligned_alloc_best_fit 只把块的 _next 低位置 1；aligned_alloc 会调 reserve 建新元数据）。
+* 访客是**两个** dyld 都在跑（磁盘那份先跑，缓存那份后跑），两者是同一份代码；注意别把两者的地址混了。
