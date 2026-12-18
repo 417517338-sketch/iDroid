@@ -72,6 +72,13 @@ void dump_cache_maps();
 void watch_dyld_path(uint64_t disk_entry);
 // --dyld-probes: watch the dyld's path with probes (they leave traps in the guest's file).
 extern bool g_dyld_probes;
+// Whether the guest's window server composites in software: the cache's QuartzCore is not
+// the one known (its layout is another one), so the Metal compositor cannot be put back
+// and Core Animation draws without a GPU. Its asynchronous layers are the ones that need
+// one: without them the path that ends backboardd (CA::OGL::AsynchronousNode::retain_surface
+// -> push_surface, ogl-context.cpp) is not taken. The app sets the variable that turns
+// them off when it knows the guest draws on the CPU; the kernel knows it too.
+extern bool g_cpu_compositor;
 // Maps the segment the dyld builds its allocator in (see the kernel's loader.cpp).
 void map_dyld_allocator_section();
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.

@@ -32,6 +32,7 @@
 namespace idroid::loader {
 
 bool g_dyld_probes = false;
+bool g_cpu_compositor = false;
 
 // The guest address of the dyld's image table, once it has been filled.
 static uint64_t g_all_image_info = 0;
@@ -345,6 +346,7 @@ void make_dynamic_region(const char* guest_dir) {
 // another cache: left alone.
 void restore_metal_compositor() {
   struct Word { uint64_t addr; uint32_t patched, original; };
+  g_cpu_compositor = false;
   static const Word kWords[] = {
       {0x184301BB4, 0x140DBE09, 0xD503237F},  // AccelServer::renderer: b sw_renderer / pacibsp
       {0x1846BA540, 0xD2800000, 0xD503237F},  // CAMetalContextCreate: mov x0, #0 / pacibsp
@@ -354,6 +356,8 @@ void restore_metal_compositor() {
     auto* p = reinterpret_cast<uint32_t*>(w.addr);
     if (!vm::range_in_guest(w.addr, 4) || (*p != w.patched && *p != w.original)) {
       logf("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
+      logf("ikernel: CA_DISABLE_ASYNCHRONOUS=1 is given to the guest's programs");
+      g_cpu_compositor = true;
       return;
     }
   }
