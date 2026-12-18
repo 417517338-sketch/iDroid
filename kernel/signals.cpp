@@ -1543,16 +1543,18 @@ bool pool_layout(PoolLayout& out) {
 void dump_pool_state(const char* tag) {
   PoolLayout lay;
   if (!pool_layout(lay)) return;
-  // The pool object is the one in __data that holds the allocator (at +0x00): the
-  // Pool of lsl/Allocator.h starts with its allocator, then the block of its own (at
-  // +0x08), the pool before it (+0x10), the last free metadata (+0x18), the memory of
-  // the pool (+0x20 and +0x28), the high water mark (+0x30) and the flags (+0x39, +0x3a).
+  // The pool object is the one in __data that holds the pool's own memory: the Pool
+  // of lsl/Allocator.h keeps it at +0x20 (the address) and +0x28 (the size), and the
+  // other fields are the allocator (+0x00), the block of its own (+0x08), the pool before
+  // it (+0x10), the last free metadata (+0x18), the high water mark (+0x30) and the flags
+  // (+0x39 and +0x3a). The pair of the address and the size is what tells it apart from
+  // the other words of the section: the last free metadata is the same address at first.
   uint64_t pool_obj = 0;
-  for (uint64_t off = 0; off + 8 <= lay.data_size && off < 0x200; off += 8) {
-    uint64_t v = 0;
-    if (!read_guest(lay.data + off, &v, 8)) break;
-    if (v == lay.alloc) {
-      pool_obj = lay.data + off;
+  for (uint64_t off = 0; off + 16 <= lay.data_size && off < 0x200; off += 8) {
+    uint64_t addr = 0, size = 0;
+    if (!read_guest(lay.data + off, &addr, 8) || !read_guest(lay.data + off + 8, &size, 8)) break;
+    if (addr == lay.alloc && size == lay.alloc_size) {
+      pool_obj = lay.data + off - 0x20;
       break;
     }
   }
