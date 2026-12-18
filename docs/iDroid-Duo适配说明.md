@@ -3623,3 +3623,115 @@ libobjc 的 __TEXT(0x180404000) 与 __DATA(0x1eb058000) 之间那 **174 MB** 全
    以后任何缓存地址都能离线定名。
 
 app 多收 `cache-paths.bin`；`tools/selftest_apk.sh` 多两条自检。
+
+## 29. b81：把崩溃的映像认对，并把它该看的字节导出来
+
+### 29.1 b80 日志的判读
+
+| | 次数 |
+|---|---|
+| SIGSEGV code 1（地址错） | 36 |
+| SIGSEGV code 2（无权限） | 30 |
+| SIGTRAP | 2 |
+| SIGILL | **0** |
+
+66 次崩溃**全在同一个函数**（pc `0x181ceea38`）；固件自检仍是 **221 nops / 236 returns**
+⇒ 固件是今天重准备的，没被旧 fwprep 污染。
+首个崩溃的进程是 `/usr/libexec/containermanagerd_system`（pid 54）。
+
+**b80 自己的日志就自相矛盾**：它报「故障在 libswift_Concurrency.dylib，基址 0x181bd6000，
+故障在其后 1,149,496 字节」，而同一份日志里导出的段写的是
+「`__TEXT at 0x181bd6000, 536088 bytes`」——**故障在该映像 __TEXT 之外 613 KB**。
+（结构体同理：b80 说在 libobjc.A.dylib，而它的 `__DATA` 只有 2,552 字节、在 0x1eb058000，
+结构体却在 0x1edfc5bc0。）
+
+**真正的主人**（离线可复核，脚本 `/workspace/work/x1/name81.py`，
+用 `cache-paths.bin` + `cache-images.bin`）：
+
+| | |
+|---|---|
+| 故障地址 | `0x181ceea38` |
+| **拥有者** | **`/usr/lib/swift/libswiftCore.dylib`，基址 `0x181c59000`** |
+| 故障在它其后 | **0x95a38 = 613,944 字节** |
+| 下一个映像基址 | `0x1821e5000`（Network.framework），**中间没有别的映像基址** |
+
+缓存里一个映像的段是连续的，所以「基址在故障之下、中间没有别的基址」就能定出主人。
+
+那张表的结构体（66 次崩溃都一样）：
+
+    [x19 0x1edfc5bc0] = 0xa80c20dd0  0  0  0x62  0  0  0  0
+                        +0x00 堆指针   +0x10 容量=0   +0x18 = 0x62
+
+fault 地址每次不同、`x11` 恒 `0xffffffff`、`x0`/`x19` 恒 `0x1edfc5bc0`
+⇒ 与第 26 节的模型**完全一致**：容量为 0 ⇒ 掩码 `0xffffffff` ⇒ 槽地址跑到表外 ~100 GB。
+
+### 29.2 ★ 病根：一个字段偏移写错了
+
+`LC_SEGMENT_64` 的布局是：
+
+| 偏移 | 含义 |
+|---|---|
+| +8 | 段名 |
+| +24 | vmaddr（内存里的地址） |
+| **+32** | **vmsize（在内存里占多大）** |
+| +40 | fileoff（在文件里的偏移） |
+| +48 | filesize（在文件里多大） |
+
+b80 的 `cache_image_of()` 把 **+40（fileoff）** 当成 **vmsize** 读
+⇒ 每个段都变得比整个缓存还大 ⇒ **映像表里第一个 base ≤ pc 的映像就对任何地址「命中」**。
+（第 28 节说的「所有段 min/max」是更早一版的同类错误。）
+
+### 29.3 Swift 侧的交叉验证（**假设**，等 b81 的字节裁决）
+
+Swift 5.10 运行时源码已下到 `/workspace/work/swift`（jsdelivr 的 GitHub 代理可用）：
+
+* `ProtocolConformance.cpp`：`ConformanceCacheEntry = { ConformanceCacheKey{const Metadata *Type;
+  const ProtocolDescriptor *Proto;}, const WitnessTable *Witness}` = 16 + 8 = **24 字节**
+  —— 正好是这张表的槽大小；它挂在 `static Lazy<ConformanceState> Conformances;` 上，
+  `Lazy::get()` 走 `swift::once(...)`（`swift/Basic/Lazy.h`）。
+* `include/swift/Runtime/Concurrent.h`：`ConcurrentReadableHashMap` 的元素存储是
+  `struct ElementStorage { uintptr_t Capacity : 32; ElemTy Elem[]; }`
+  —— **容量是 32 位位域**，元素紧跟其后。
+
+⇒ 若成立，病根是 **`swift::once` 没跑**：`ConformanceState` 没被构造，
+容量成了垃圾值 ⇒ 查表时掩码成了 `0xffffffff`。
+接着要查 `swift::once` → `pthread_once` → `__ulock_wait` 这条链在访客里通不通。
+
+### 29.4 b81 改的四处
+
+1. **`cache_image_of()` → `cache_image_containing()`**：vmsize 从 +32 读；
+   地址必须落在**某一个段**里；命中时打印**段名、段的大小、段内偏移**；
+   不在任何映像里时打印它**夹在哪两个映像之间**。
+2. **`cache-images.bin` 导出全部 4776 个映像**（152,832 字节，原来只有前 128 个），且只写一次。
+3. **`cache-paths.bin` 只写一次**（原来 66 次崩溃就写 66 × 357 KB）。
+4. **大库的 __TEXT 不整段导出**：只导故障点附近 **±32 KB**（文件名加 `-near`）；
+   另外导出**结构体的 256 字节**与**它指向的表的 1 KB**
+   （`crash-struct.bin` / `crash-table.bin`）。
+
+★ 只改内核，**不用重装固件**；签名固定，`adb install -r` 直接覆盖。
+
+### 29.5 下一轮要回答
+
+1. 故障所在的确切库与段（按离线分析应是 libswiftCore.dylib 的 __TEXT）。
+2. 结构体 `0x1edfc5bc0` 属于哪个映像的哪个段，还是在缓存的动态数据区里。
+3. 离线反汇编 libswiftCore 故障点 ±32 KB：查表函数与它的初始化函数。
+4. `crash-table.bin`：那张表的真实内容（槽、键、值）。
+
+
+### 29.6 崩溃点的指令（离线反汇编，可复核）
+
+把日志里那一行（insns @0x181ceea38，只有同一行的 8 个字是可信的）拿去反汇编：
+
+    0: f940014e   ldr   x14, [x10]        ; 取槽里的键
+    4: eb0e013f   cmp   x9, x14           ; 与要找的键（x9）比
+    8: 540003a1   b.ne  +0x7c             ; 不等就接着找
+    c: a940a3e2   ldp   x2, x8, [sp, #0x8] ; 相等：值已经在栈上
+    10: 17ffffd8  b     -0x90
+    14: a90003e1  stp   x1, x0, [sp]
+    18: aa0903e1  mov   x1, x9
+    1c: f9000be8  str   x8, [sp, #0x10]
+
+崩的就是第一条：槽地址算错了（容量为 0 ⇒ 掩码 0xffffffff），
+所以取键的那次 load 落到表外约 100 GB 的未映射地址。
+要找的键在 x9；此前已验证 x24 == key>>9，与索引公式 (key ^ (key>>9)) & mask 一致。
+

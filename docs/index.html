@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b80</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b81</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -31,69 +31,83 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b80</h1>
-<p class="sub"><b>崩溃几乎全消</b>：b79 的日志里 SIGILL <b>0</b> 次、SIGTRAP <b>0</b> 次、
-SIGSEGV 只剩 <b>1</b> 次（b78 是 1 / 15 / 56）。<br>
-访客跑到了 <b>backboardd / xpcproxy / securityd / seld / keybagd</b>，日志结束时还活着。<br>
-这一版把<b>前两轮认错的映像</b>纠正过来，并把日志从 1.3 GB 拉回正常量级。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b81</h1>
+<p class="sub"><b>病根找到了，是个字段偏移写错了</b>：b80 的日志里 SIGILL <b>0</b> 次、
+SIGTRAP <b>2</b> 次、SIGSEGV <b>66</b> 次，66 次全在同一个函数；
+b80 报的三个映像名<b>全是错的</b>，而且它<b>自己的日志就自相矛盾</b>。<br>
+这一版把判据修正，并且把<b>该看的那几个字节</b>真正导出来。</p>
 
-<div class="ok"><b>与 b72–b79 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b80.apk</code><br>
-<b>不用重装固件</b>（b80 只改内核和 app）。</div>
+<div class="ok"><b>与 b72–b80 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b81.apk</code><br>
+<b>不用重装固件</b>（b81 只改内核）。</div>
 
-<h2>前两轮把崩溃的映像认错了</h2>
-<p>b79 把 libobjc 的<b>整个 __TEXT</b>（297,744 字节）导了出来，
-拿崩溃函数的那几条指令去搜：</p>
-<pre>mov w10, #0x18   umull x10,w12,w10   lsr x11,x9,#9   eor w12,w11,w9   add x10,x8,x10
-→ 在 libobjc 的 297 KB 里一个都没有  ⇒ 崩的函数不在 libobjc 里</pre>
-<p><b>错在哪</b>：<code>cache_image_of()</code> 原来用「所有段的最小 vmaddr」到
-「所有段的最大 vmaddr+vmsize」判命中。而<b>缓存里一个映像的段并不挨着</b>——
-libobjc 的 __TEXT(0x180404000) 与 __DATA(0x1eb058000) 之间那 <b>174 MB</b> 全被它吞了，
-于是映像表里的<b>第一个</b>对任何地址都「命中」。</p>
+<h2>病根：把 fileoff 当成了 vmsize</h2>
+<p><code>LC_SEGMENT_64</code> 的布局是固定的：</p>
 <table>
-<tr><th></th><th>b78 / b79 说的</th><th>实际的</th></tr>
-<tr><td>故障地址</td><td colspan="2">0x181ceea38</td></tr>
-<tr><td>映像基址</td><td>0x180404000（libobjc）</td><td><b>0x181c59000</b></td></tr>
-<tr><td>故障在映像内</td><td>26 MB（而它的 __TEXT 只有 297 KB ⇒ 不可能）</td><td>0x95a38 = 614 KB ✓</td></tr>
-<tr><td>路径长度</td><td>24 字符</td><td><b>33 字符</b></td></tr>
+<tr><th>偏移</th><th>含义</th></tr>
+<tr><td>+8</td><td>段名</td></tr>
+<tr><td>+24</td><td>vmaddr（内存里的地址）</td></tr>
+<tr><td><b>+32</b></td><td><b>vmsize（在内存里占多大）</b></td></tr>
+<tr><td>+40</td><td>fileoff（在文件里的偏移）</td></tr>
+<tr><td>+48</td><td>filesize（在文件里多大）</td></tr>
 </table>
-<p>b80 把判据改成「地址必须落在<b>某一个段</b>里」，名字和导出的字节就都对了；
-并且把<b>缓存的整张路径表</b>导出来（<code>cache-paths.bin</code>），
-以后任何缓存地址都能离线定名。</p>
+<p>而 <code>cache_image_of()</code> 读的是 <b>+40</b> ⇒ 每个段都变得比整个缓存还大
+⇒ <b>映像表里第一个 base ≤ pc 的映像就对任何地址「命中」</b>。
+（第 28 节说的「所有段 min/max」是更早一版的同类错误。）</p>
 
-<h2>那一次崩溃的结构体</h2>
-<pre>[x19 0x1edfc5bc0]: +0x00 表基址 0xa8105a6b0    +0x08 0    +0x10 0（容量，又是 0）
-                    +0x18 0x1a6   +0x20 0x100000000   +0x28 0xa81058730   +0x30 0x100
+<h2>b80 自己的日志就自相矛盾</h2>
+<pre>ikernel:   the fault is in the cache image /usr/lib/swift/libswift_Concurrency.dylib
+ikernel:   the image is at 0x181bd6000, the fault is 1149496 bytes into it
+ikernel:   crash-libswift_Concurrency.dylib-TEXT.bin: __TEXT at 0x181bd6000, 536088 bytes
+                                                       ↑ 故障在它 __TEXT 之外 613 KB ⇒ 名字一定不对</pre>
+<p>离线用 <code>cache-paths.bin</code> + <code>cache-images.bin</code> 定出真正的主人：</p>
+<table>
+<tr><th></th><th>b78 / b79 / b80 说的</th><th>实际的</th></tr>
+<tr><td>故障地址</td><td colspan="2">0x181ceea38</td></tr>
+<tr><td>映像基址</td><td>0x180404000（libobjc）<br>0x181bd6000（libswift_Concurrency）</td><td><b>0x181c59000</b></td></tr>
+<tr><td>是谁</td><td>libobjc / libswift_Concurrency / QuartzCore</td><td><b>/usr/lib/swift/libswiftCore.dylib</b></td></tr>
+<tr><td>故障在映像内</td><td>26 MB（而它的 __TEXT 只有 297 KB ⇒ 不可能）</td><td>0x95a38 = 614 KB ✓</td></tr>
+</table>
+<p>下一个映像的基址是 0x1821e5000（Network.framework），<b>中间没有别的映像基址</b>；
+缓存里一个映像的段是连续的，所以主人只能是它。</p>
 
-键 = [x20] 里的指针 0x1e3ca4ce8（缓存数据区里 ⇒ 一个字符串指针）
-调用者的栈上正躺着 "NSNotifi…cation…"（通知名）
-⇒ 一张以字符串指针为键、16 字节值为载荷、24 字节一槽的表
-⇒ objc4 的源码里没有它（objc-opt.mm 无哈希表）⇒ 在 dyld3 一类的库里</pre>
+<h2>那张 24 字节一槽的表</h2>
+<pre>[x19 0x1edfc5bc0] = 0xa80c20dd0  0  0  0x62  0  0  0  0
+                        +0x00 表基址(堆)   +0x10 容量=0   +0x18 0x62
 
-<h2>b80 的三处改动</h2>
+66 次崩溃：fault 地址每次不同、x11 恒 0xffffffff、x0/x19 恒 0x1edfc5bc0
+⇒ 容量为 0 ⇒ 掩码 0xffffffff ⇒ 槽地址跑到表外 ~100 GB</pre>
+<p>Swift 运行时源码（已下到沙箱）里有一张<b>正好 24 字节一槽</b>的表：
+<code>ConformanceCacheEntry = {Type, Proto, Witness}</code>，
+它挂在 <code>Lazy&lt;ConformanceState&gt;</code> 上，初始化走 <code>swift::once</code>。
+⇒ 假设：<b>once 没跑，ConformanceState 没被构造</b>。这一条等 b81 的字节裁决。</p>
+
+<h2>b81 的四处改动</h2>
 <ol>
-<li><b>判据</b>：地址必须落在某一个段里（<code>vmaddr &lt;= pc &lt; vmaddr+vmsize</code>）。</li>
-<li><b>诊断不再刷屏</b>：「处理器拒绝的那个字」只在真的要报崩溃时打
-    （b79 打在每次陷阱上，日志被写成 1.3 GB，开头 1.28 MB 全被截掉）。</li>
-<li><b>导出缓存路径表</b>（<code>cache-paths.bin</code>）。</li>
+<li><b>判据</b>：vmsize 从 +32 读；地址必须落在<b>某一个段</b>里；
+    命中时打印<b>段名、段的大小、段内偏移</b>；不在任何映像里时打印它<b>夹在哪两个映像之间</b>。</li>
+<li><b>映像表导全</b>：<code>cache-images.bin</code> 现在是全部 <b>4776</b> 个映像（原来只有前 128 个）。</li>
+<li><b>只写一次</b>：映像表与路径表都不再每次崩溃重写。</li>
+<li><b>该看的字节</b>：大库的 __TEXT 只导故障点附近 <b>±32 KB</b>（文件名加 <code>-near</code>）；
+    另外导出<b>结构体本身的 256 字节</b>与<b>它指向的表的 1 KB</b>。</li>
 </ol>
 
 <h2>还剩什么（下一轮）</h2>
 <ul>
-<li><b>那个库是谁</b>：下一轮日志会说出正确的名字（判据修好了）。</li>
-<li><b>离线读那张表</b>：拿到那个库的 __TEXT/__DATA 字节后读查表函数，
-    再看初始化在哪一步被跳过。</li>
-<li><b>进桌面</b>：backboardd 已经在跑，日志不再被刷爆，访客应该能走得更远。</li>
+<li><b>故障的确切库与段</b>：日志会说；离线再反汇编 libswiftCore 故障点 ±32 KB，
+    读出<b>查表函数</b>与它的<b>初始化函数</b>。</li>
+<li><b>结构体属于谁</b>：还是在缓存的动态数据区里。</li>
+<li><b>进桌面</b>：66 次崩溃的循环解掉，访客才走得下去。</li>
 </ul>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b80）</span></a>
-  <a href="IDuo-v0.8-b80.apk"><b>IDuo-v0.8-b80.apk</b><span>APK · 0.9-50-gDUO / 229 · 与 b72–b79 同签名</span></a>
-  <a href="IDuo-v0.8-b79.apk"><b>IDuo-v0.8-b79.apk</b><span>上一版（b79）· 0.9-49-gDUO / 228 · 同签名</span></a>
-  <a href="交接_b80.md"><b>交接_b80.md</b><span>这一版：b79 日志的判读、认错映像的证据、b80 的三处改动</span></a>
-  <a href="交接_b79.md"><b>交接_b79.md</b><span>上一版：b78 日志判读、崩溃模型的算术证明、标准 PAC 族</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 28 节 = 这一轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b80.patch"><b>idroid-duo-v0.9-min-b80.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b81）</span></a>
+  <a href="IDuo-v0.8-b81.apk"><b>IDuo-v0.8-b81.apk</b><span>APK · 0.9-51-gDUO / 230 · 与 b72–b80 同签名</span></a>
+  <a href="IDuo-v0.8-b80.apk"><b>IDuo-v0.8-b80.apk</b><span>上一版（b80）· 0.9-50-gDUO / 229 · 同签名</span></a>
+  <a href="交接_b81.md"><b>交接_b81.md</b><span>这一版：b80 日志判读、字段偏移的病根、b81 的四处改动</span></a>
+  <a href="交接_b80.md"><b>交接_b80.md</b><span>上一版：b79 日志的判读、认错映像的证据</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 29 节 = 这一轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b81.patch"><b>idroid-duo-v0.9-min-b81.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>
   <a href="triage.sh"><b>triage.sh</b><span>日志包自检：包里有什么、关键行在哪</span></a>
