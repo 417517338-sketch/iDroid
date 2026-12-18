@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b82</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b83</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -31,89 +31,87 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b82</h1>
-<p class="sub"><b>崩溃点钉死在一个函数上了</b>：b81 的日志里 SIGILL <b>0</b> 次、SIGTRAP <b>2</b> 次、
-SIGSEGV <b>60</b> 次，60 次全在同一个函数 —— 一张 <b>24 字节一槽</b>的哈希表的查表函数，
-在 <b>/usr/lib/swift/libswiftCore.dylib</b> 的 __TEXT 里。<br>
-病根一句话说清：<b>扩容函数把「容量」写进结构体的 +0x10，读回来却是 0</b>，
-掩码于是成了 0xffffffff，槽地址跑到表外约 100 GB。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b83</h1>
+<p class="sub"><b>病根找到了，而且是我们的</b>：b81 那 60 次 SIGSEGV 不是访客写丢了什么，
+而是<b>我们内核自己把访客的 <code>umax w8,w8,#0x40</code> 模拟成了 <code>umax w8,w8,#0</code></b>
+—— CSSC 立即数形式在 <b>bits 17:10</b>（8 位），我们读成了 <b>bits 15:10</b>（6 位）。</p>
 
-<div class="ok"><b>与 b72–b81 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b82.apk</code><br>
-<b>不用重装固件</b>（b82 只改内核）。</div>
+<div class="ok"><b>与 b72–b82 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b83.apk</code><br>
+<b>不用重装固件</b>（b83 只改内核）。<br>
+本轮唯一的硬指标：<b>SIGSEGV 从 60 降到 0</b>。</div>
 
-<h2>名字第一次说对了</h2>
-<pre>the fault is in the cache image /usr/lib/swift/libswiftCore.dylib
-the image is at 0x181c59000, the fault is 612920 bytes into it
-the segment is __TEXT at 0x181c59000 (5812696 bytes in memory, 5812696 in the file)
-the structure at 0x1edfc5bc0 is in the cache image ... libswiftCore.dylib, in the segment __DATA_DIRTY</pre>
-<p>612920 = <b>0x95a38</b>，与上一轮离线算出的 0x95a38 <b>一模一样</b>；
-b78/b79/b80 三轮叫错的三个库（libobjc / libswift_Concurrency / QuartzCore）到此作废。</p>
-
-<h2>崩溃的那个函数</h2>
-<pre>0x181cee904  ldr  w9, [x0, #0x10]     ← 容量（32 位）
-0x181cee908  cbz  w9, ...             ← 容量为 0 ⇒ 另一条路
-0x181cee90c  ldr  x11, [x0]           ← 表基址
-0x181cee914  lsr  x10, x12, #9
-0x181cee918  eor  w10, w10, x12
-0x181cee91c  sub  w13, w9, #0x1       ← 容量 - 1
-0x181cee920  and  w14, w13, w10       ← 索引
-0x181cee924  mov  w10, #0x18          ← 24
-0x181cee930  ldr  x16, [x10]
-0x181ceea04  bl   0x181cf83f0         ← 扩容（grow）
-0x181ceea10  ldr  w10, [x19, #0x10]   ← ★ 读回容量
-0x181ceea38  ldr  x14, [x10]          ← ★★ 崩在这里</pre>
+<h2>编码是 clang 说了算</h2>
+<p>访客跑在 arm64e.x1（A20 Pro，有 FEAT_CSSC），宿主是 XRing O3（ARMv8，<b>没有</b> FEAT_CSSC）
+⇒ CSSC 必须由内核软件模拟。用 NDK r29 的 clang 21 汇编
+（<code>-march=armv8.7-a+cssc</code>）+ <code>llvm-objdump -d</code> 实测：</p>
 <table>
-<tr><th>位置</th><th>是什么</th></tr>
-<tr><td>结构体 +0x00</td><td>表基址（堆）</td></tr>
-<tr><td>+0x08 / +0x0c</td><td>用掉的槽数 / 空槽数</td></tr>
-<tr><td><b>+0x10</b></td><td><b>容量（32 位）</b>，掩码 = 容量-1</td></tr>
-<tr><td>槽</td><td><b>24 字节</b> = 键 8 + 值 16</td></tr>
-<tr><td>索引</td><td>(键 ^ (键&gt;&gt;9)) &amp; (容量-1)</td></tr>
-<tr><td>空槽标记</td><td>-2</td></tr>
+<tr><th>汇编</th><th>编码</th><th>bits 17:10（对）</th><th>bits 15:10（我们读到的）</th></tr>
+<tr><td><code>umax w8, w8, #0x40</code></td><td>0x11c50108</td><td><b>0x40 = 64</b></td><td>0x00</td></tr>
+<tr><td><code>smax w8, w8, #-1</code></td><td>0x11c3fd08</td><td>0xff = -1</td><td>0x3f</td></tr>
+<tr><td><code>smax w8, w8, #-0x80</code></td><td>0x11c20108</td><td>0x80 = -128</td><td>0x00</td></tr>
+<tr><td><code>umax w8, w8, #0xff</code></td><td>0x11c7fd08</td><td>0xff = 255</td><td>0x3f</td></tr>
+<tr><td><code>umin w8, w8, #0x03</code></td><td>0x11cc0d08</td><td>0x03</td><td>0x03</td></tr>
 </table>
+<p>立即数字段是 <b>8 位</b>，smax/smin 符号扩展、umax/umin 零扩展；
+<b>6 位装不下 64</b> ⇒ 读 6 位必然读错。</p>
 
-<h2>病根</h2>
-<pre>grow (0x181cf83f0):
-  0x181cf842c  umax w8, w8, #0x40      ← 容量至少 64
-  0x181cf8430  str  w8, [x0, #0x10]    ← ★★ 容量写在这里
-  0x181cf8440  bl   malloc
-  0x181cf8444  str  x0, [x19]          ← 新表基址
+<h2>故障链（grow 在 0x181cf83f0，b81 日志导出的原话）</h2>
+<pre>0x181cf8428  add  w8, w8, #0x1        ← 向上取整到 2 的幂
+0x181cf842c  umax w8, w8, #0x40       ← ★★★ 容量下限 64（0x11c50108）
+0x181cf8430  str  w8, [x0, #0x10]     ← ★★ 容量写在这里
+0x181cf8438  umull x0, w8, w9         ← 新表多大（24 字节一槽）
+0x181cf8440  bl   malloc
+0x181cf8444  str  x0, [x19]           ← 新表基址</pre>
+<p>访客要的新容量是 0 ⇒ <code>sub w8,w1,#1</code> 得 0xffffffff ⇒ 摊开位后
+<code>add #1</code> <b>回绕成 0</b> ⇒ <b><code>umax #0x40</code> 就是那道保险</b>（把它抬回 64）。
+我们读成 <code>#0</code> ⇒ <b>保险丝被剪</b> ⇒ 容量 0 ⇒ 掩码 0xffffffff
+⇒ 槽地址飞出约 100 GB ⇒ 60 次 SIGSEGV。</p>
+<div class="warn"><b>更正 b81/b82 的结论</b>：当时写的是「写进去的容量，在写与读之间被抹掉了」。
+<b>没有东西被抹掉</b> —— 写进去的值<b>本身就是 0</b>，因为我们自己把 <code>umax #0x40</code>
+执行成了 <code>umax #0</code>。b81 的算术证明（fault == 基址 + 索引×24，56/56 逐位相等）依然成立。</div>
 
-算术证明（键 0x26a661778，键&gt;&gt;9 = 0x135330b 与日志里的 x24 一字不差）：
-  (键 ^ (键&gt;&gt;9)) &amp; 0xffffffff = 0x6b532473
-  基址 0xa80c20dd0 + 0x6b532473 × 24 = 0x14908d7898   ← 故障地址，逐位相等</pre>
-<p>⇒ 掩码是全 1 ⇒ <b>容量被读成了 0</b>。结构体 12 次采样：<b>+0x00 表基址每次都不同</b>
-（grow 确实跑过），<b>+0x10 容量每一次都是 0</b>。
-已排除：访客对缓存脏数据的写<b>是</b>落地的（dyld 的 __all_image_info 前后两份差 71 字节）；
-访客自己也算不错；判据也没错。</p>
-<p>⇒ <b>写进去的容量，在写与读之间被抹掉了</b>。分清「写丢了」与「写完又被写回 0」，
-要 grow 的完整函数体。</p>
+<h2>波及面：不止 libswiftCore</h2>
+<p>普查访客代码里所有 CSSC 立即数指令（扫 b81 日志包的 __TEXT 段）：</p>
+<table>
+<tr><th>库</th><th>CSSC 立即数指令</th><th>旧解码读错</th></tr>
+<tr><td>QuartzCore</td><td>58</td><td><b>7</b></td></tr>
+<tr><td>dyld</td><td>6</td><td><b>1</b></td></tr>
+<tr><td>libswift_Concurrency</td><td>38</td><td>0</td></tr>
+<tr><td>libsystem_c</td><td>13</td><td>0</td></tr>
+<tr><td>libswiftCore（故障点附近）</td><td>9</td><td>0</td></tr>
+<tr><td>libobjc</td><td>5</td><td>0</td></tr>
+<tr><td><b>合计</b></td><td><b>135</b></td><td><b>8</b></td></tr>
+</table>
+<p>读错的 8 条里，<b>4 条旧解码给出的正是 0</b> —— 与崩溃点同一种失效（把下限夹成 0）。</p>
 
-<h2>b82 改的三处</h2>
+<h2>b83 改的三处</h2>
 <ol>
-<li><b>崩溃的那个库，整个 __TEXT 都导出来</b>（≤ 8 MB 的段不再切窗口）：
-    libswiftCore 的 __TEXT 是 5,812,696 字节 ⇒ 整段出来。
-    比 32 KB 的窗口多出 7 KB，而 <b>grow 的函数体正好在窗口外 6,580 字节处</b>。</li>
-<li><b>「崩溃前最后一次调用」那个函数的代码从 128 字节加到 512 字节</b> ⇒ grow 的函数体在日志里。</li>
-<li><b>结构体与表各导 4 KB</b>（原来 256 B / 1 KB）。</li>
+<li><b>kernel/slice_ops.h</b>：CSSC 立即数的解码收进这一个文件
+    （<code>cssc_imm_kind</code> / <code>cssc_imm8</code> / <code>cssc_imm_value</code>），
+    <code>cssc_minmax_imm</code> 改成<b>吃整个指令字</b>，解码不会再分叉。</li>
+<li><b>kernel/isa_compat.cpp</b>：改调新接口；顺手把几条<b>伪造的</b>注释编码换成 clang 实测的
+    （<code>smin x4,x5,x6</code> 真的是 <code>0x9ac668a4</code>；寄存器形式的解码本身是对的）。</li>
+<li><b>tests/host/sliceopstest.cpp</b>：宿主测试 55 条 → <b>84 条</b>，新增的 29 条全是
+    「编码字 → 解码 → 值」，每条用的字都出自 clang 实测。</li>
 </ol>
 
 <h2>还剩什么（下一轮）</h2>
 <ul>
-<li><b>grow 的完整函数体</b>：rehash 循环里有没有把 +0x10 写成 0。</li>
-<li><b>这张表是谁</b>：找它的调用者与初始化函数。</li>
-<li><b>进桌面</b>：60 次崩溃的循环解掉，访客才走得下去。</li>
+<li><b>SIGSEGV 是否归零</b>（本轮唯一的硬指标）。</li>
+<li>若归零而访客还没进桌面：日志会指向下一个拦路虎。</li>
+<li>「这张 24 字节一槽的哈希表是谁」—— Swift 侧 <code>ConformanceCacheEntry = {Type, Proto, Witness}</code>
+    正好 24 字节，<b>仍是假设</b>，未证实。</li>
 </ul>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b82）</span></a>
-  <a href="IDuo-v0.8-b82.apk"><b>IDuo-v0.8-b82.apk</b><span>APK · 0.9-52-gDUO / 231 · 与 b72–b81 同签名</span></a>
-  <a href="IDuo-v0.8-b81.apk"><b>IDuo-v0.8-b81.apk</b><span>上一版（b81）· 0.9-51-gDUO / 230 · 同签名</span></a>
-  <a href="交接_b82.md"><b>交接_b82.md</b><span>这一版：b81 日志判读、查表函数的反汇编、容量写丢的证据</span></a>
-  <a href="交接_b81.md"><b>交接_b81.md</b><span>上一版：b80 日志判读、字段偏移的病根</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 30 节 = 这一轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b82.patch"><b>idroid-duo-v0.9-min-b82.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b83）</span></a>
+  <a href="IDuo-v0.8-b83.apk"><b>IDuo-v0.8-b83.apk</b><span>APK · 0.9-53-gDUO / 232 · 与 b72–b82 同签名</span></a>
+  <a href="IDuo-v0.8-b82.apk"><b>IDuo-v0.8-b82.apk</b><span>上一版（b82）· 0.9-52-gDUO / 231 · 同签名</span></a>
+  <a href="交接_b83.md"><b>交接_b83.md</b><span>这一版：病根的完整证据链、编码的裁判过程、波及面普查</span></a>
+  <a href="交接_b82.md"><b>交接_b82.md</b><span>上一版：b81 日志判读、查表函数的反汇编</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 30.6/30.7 节 = 这一轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b83.patch"><b>idroid-duo-v0.9-min-b83.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>
   <a href="triage.sh"><b>triage.sh</b><span>日志包自检：包里有什么、关键行在哪</span></a>
