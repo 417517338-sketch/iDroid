@@ -1739,7 +1739,11 @@ static bool cache_image_of(uint64_t pc, uint64_t* mh_out, char* out, size_t cap)
     static uint8_t cmds[1u << 16];
     const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
     if (!read_guest(info.address + sizeof mh, cmds, size)) continue;
-    uint64_t lo = ~0ull, hi = 0;
+    // The address has to be inside ONE segment of the image. The segments of an image of
+    // the cache are not next to each other: its code is at one end of the cache and its
+    // data at the other, so the span from the lowest of them to the highest covers half
+    // of the cache, and the first image of the list answers for every address in it.
+    bool inside = false;
     for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
       uint32_t cmd, len;
       memcpy(&cmd, cmds + at, 4);
@@ -1749,17 +1753,58 @@ static bool cache_image_of(uint64_t pc, uint64_t* mh_out, char* out, size_t cap)
         uint64_t vmaddr, vmsize;
         memcpy(&vmaddr, cmds + at + 24, 8);
         memcpy(&vmsize, cmds + at + 40, 8);
-        if (vmaddr < lo) lo = vmaddr;
-        if (vmaddr + vmsize > hi) hi = vmaddr + vmsize;
+        if (pc >= vmaddr && pc < vmaddr + vmsize) { inside = true; break; }
       }
       at += len;
     }
-    if (!hi || pc < lo || pc >= hi) continue;
+    if (!inside) continue;
     read_guest_string(base + info.path_offset, out, cap);
     if (mh_out) *mh_out = info.address;
     return true;
   }
   return false;
+}
+
+// The paths of all the images of the cache, written out: they are one long run of
+// strings in the cache, and with them any address of the cache can be named later,
+// without the guest running again.
+static void dump_cache_paths() {
+  const uint64_t base = loader::g_cache.base;
+  if (!base) return;
+  uint32_t images[2];  // imagesOffset, imagesCount
+  if (!read_guest(base + 0x1c0, images, sizeof images) || images[1] > 20000) return;
+  uint32_t lo = 0xffffffffu, hi = 0;
+  for (uint32_t i = 0; i < images[1]; ++i) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    if (!read_guest(base + images[0] + i * sizeof info, &info, sizeof info)) return;
+    if (info.path_offset < lo) lo = info.path_offset;
+    if (info.path_offset > hi) hi = info.path_offset;
+  }
+  if (hi < lo || hi - lo > (4u << 20)) return;
+  const uint64_t len = hi - lo + 512;
+  int fd = open("cache-paths.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    logf("  cannot write cache-paths.bin: %s", strerror(errno));
+    return;
+  }
+  static uint8_t buf[1u << 20];
+  uint64_t left = len, at_addr = base + lo;
+  while (left) {
+    const size_t want = left < sizeof buf ? static_cast<size_t>(left) : sizeof buf;
+    if (!read_guest(at_addr, buf, want)) {
+      logf("  cache-paths.bin: stopped at %#llx", (unsigned long long)at_addr);
+      break;
+    }
+    if (write(fd, buf, want) != static_cast<ssize_t>(want)) {
+      logf("  cache-paths.bin: write failed");
+      break;
+    }
+    at_addr += want;
+    left -= want;
+  }
+  close(fd);
+  logf("ikernel: cache-paths.bin: %llu bytes at %#llx (%u images)",
+       (unsigned long long)len, (unsigned long long)(base + lo), images[1]);
 }
 
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
@@ -1813,6 +1858,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   // the guest's own arithmetic is what went wrong.
   isa_compat::dump_emulated();
   dump_cache_header();
+  dump_cache_paths();
   log_guest_frames(m.regs[29]);
   log_crash_messages();
 }
@@ -2165,16 +2211,19 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       return;
     }
     case SIGILL:
+      if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
+      if (emulate_sysreg(uc)) return;
       // The word the processor refused, as it is now: the page of the guest's code may be
       // rewritten in the handling of the trap, and then the word in memory is not the one
       // that failed. The one that failed is the one the processor had.
+      // It is written down only here, where the guest is really going to die: the trap
+      // itself comes a hundred thousand times a minute, and one line for each of them
+      // buried the log in paper.
       {
         uint32_t insn = 0;
         if (read_guest(pc, &insn, sizeof insn))
           logf("ikernel:   the instruction at %#llx is %08x", (unsigned long long)pc, insn);
       }
-      if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
-      if (emulate_sysreg(uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
       break;
     case SIGTRAP:

@@ -54,6 +54,7 @@ final class LogShare {
                 if ((n.startsWith("dyld-") && n.endsWith(".bin"))
                         || (n.startsWith("crash-") && n.endsWith(".bin")) || n.equals("cache-header.bin")
                         || n.equals("cache-images.bin") || n.equals("cache-dynamic.bin")
+                        || n.equals("cache-paths.bin")
                         || n.equals("cache-maps.txt"))
                     tail(out, n, f, 64L << 20);
             }
