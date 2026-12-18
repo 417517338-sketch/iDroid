@@ -1477,66 +1477,119 @@ static void dump_crashing_image(uint64_t pc) {
   }
 }
 
-// The segments of an image of the shared cache, written out: the code of the function that
-// faults, and the data of the structure it walks. A number in the log says nothing about
-// either; the bytes do.
-static void dump_cache_image_segments(uint64_t mh_addr, uint64_t pc, const char* image_path) {
-  if (!mh_addr) return;
+// A segment of an image of the shared cache, as its load command says it.
+struct CacheSeg {
+  char name[17] = {0};
+  uint64_t vmaddr = 0, vmsize = 0, filesize = 0;
+};
+
+// The segments of the image whose mach header is at mh. The load command of a segment
+// (LC_SEGMENT_64) says: the name at +8, the address in memory at +24, the size in memory
+// at +32, the offset in the file at +40 and the size in the file at +48. The size in memory
+// is the range the segment covers; the size in the file is how much of that range has code
+// or data in it, the rest being zero fill.
+static int cache_image_segments(uint64_t mh_addr, CacheSeg* out, int max) {
   uint32_t mh[8];
-  if (!read_guest(mh_addr, mh, sizeof mh) || mh[0] != 0xfeedfacf) return;
+  if (!read_guest(mh_addr, mh, sizeof mh) || mh[0] != 0xfeedfacf) return 0;
   static uint8_t cmds[1u << 16];
   const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
-  if (!read_guest(mh_addr + sizeof mh, cmds, size)) return;
-  // The files carry the image's own name, so that two images do not write over each other:
-  // "crash-libobjc.A.dylib-TEXT.bin".
-  char tag[96] = {0};
-  const char* slash = strrchr(image_path, '/');
-  snprintf(tag, sizeof tag, "crash-%s", slash ? slash + 1 : image_path);
+  if (!read_guest(mh_addr + sizeof mh, cmds, size)) return 0;
+  int n = 0;
   for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
     uint32_t cmd, len;
     memcpy(&cmd, cmds + at, 4);
     memcpy(&len, cmds + at + 4, 4);
     if (len < 8 || len > size - at) break;
-    if (cmd == 0x19 && len >= 72) {  // LC_SEGMENT_64
-      char name[17] = {0};
-      uint64_t vmaddr, vmsize, filesize;
-      memcpy(name, cmds + at + 8, 16);
-      memcpy(&vmaddr, cmds + at + 24, 8);
-      memcpy(&vmsize, cmds + at + 32, 8);
-      memcpy(&filesize, cmds + at + 48, 8);
-      const bool wanted = strncmp(name, "__TEXT", 6) == 0 || strncmp(name, "__DATA", 6) == 0;
-      if (wanted && filesize && filesize < (64u << 20)) {
-        char path[160];
-        snprintf(path, sizeof path, "%s-%s.bin", tag, name[2] ? name + 2 : "seg");
-        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) {
-          logf("  cannot write %s: %s", path, strerror(errno));
-        } else {
-          static uint8_t buf[1u << 20];
-          uint64_t left = filesize, at_addr = vmaddr;
-          while (left) {
-            size_t want = left < sizeof buf ? static_cast<size_t>(left) : sizeof buf;
-            if (!read_guest(at_addr, buf, want)) {
-              logf("  %s: stopped at %#llx", path, (unsigned long long)at_addr);
-              break;
-            }
-            if (write(fd, buf, want) != static_cast<ssize_t>(want)) {
-              logf("  %s: write failed", path);
-              break;
-            }
-            at_addr += want;
-            left -= want;
-          }
-          close(fd);
-          logf("ikernel:   %s: %s at %#llx, %llu bytes%s", path, name, (unsigned long long)vmaddr,
-               (unsigned long long)filesize,
-               pc >= vmaddr && pc < vmaddr + vmsize ? " (the fault is here)" : "");
-        }
-      }
+    if (cmd == 0x19 && len >= 72 && n < max) {  // LC_SEGMENT_64
+      CacheSeg& s = out[n++];
+      memcpy(s.name, cmds + at + 8, 16);
+      memcpy(&s.vmaddr, cmds + at + 24, 8);
+      memcpy(&s.vmsize, cmds + at + 32, 8);
+      memcpy(&s.filesize, cmds + at + 48, 8);
     }
     at += len;
   }
+  return n;
 }
+
+// The segments of an image of the shared cache, written out: the code of the function that
+// faults, and the data of the structure it walks. A number in the log says nothing about
+// either; the bytes do.
+//
+// The text of a big library is bigger than a log package should carry, so for those only
+// the part around the fault is written out, and the rest is left in the cache.
+static void dump_cache_image_segments(uint64_t mh_addr, uint64_t addr, const char* image_path) {
+  if (!mh_addr) return;
+  CacheSeg segs[96];
+  const int n = cache_image_segments(mh_addr, segs, 96);
+  if (!n) return;
+  // The files carry the image's own name, so that two images do not write over each other:
+  // "crash-libobjc.A.dylib-TEXT.bin".
+  char tag[96] = {0};
+  const char* slash = strrchr(image_path, '/');
+  snprintf(tag, sizeof tag, "crash-%s", slash ? slash + 1 : image_path);
+  // One image is written out once: a library that crashes again and again would otherwise
+  // fill the log package with the same bytes.
+  {
+    static char done[24][96];
+    static int n_done = 0;
+    for (int i = 0; i < n_done; ++i) {
+      if (!strcmp(done[i], tag)) return;
+    }
+    if (n_done < 24) snprintf(done[n_done++], sizeof done[0], "%s", tag);
+  }
+  for (int i = 0; i < n; ++i) {
+    const CacheSeg& s = segs[i];
+    const bool wanted = strncmp(s.name, "__TEXT", 6) == 0 || strncmp(s.name, "__DATA", 6) == 0;
+    if (!wanted || !s.filesize || s.filesize >= (64u << 20)) continue;
+    const bool in_it = addr >= s.vmaddr && addr < s.vmaddr + s.vmsize;
+    // The text of a big library is not written out whole: only the part around the
+    // address is, and the name of the file says that it is a part.
+    uint64_t start = s.vmaddr, end = s.vmaddr + s.filesize;
+    if (s.filesize > (4u << 20) && in_it) {
+      const uint64_t around = 0x8000;
+      start = addr > around && addr - around > s.vmaddr ? addr - around : s.vmaddr;
+      end = addr + around < s.vmaddr + s.filesize ? addr + around : s.vmaddr + s.filesize;
+    }
+    char path[192];
+    snprintf(path, sizeof path, "%s-%s.bin", tag, s.name[2] ? s.name + 2 : "seg");
+    if (end - start != s.filesize) {
+      char near[208];
+      snprintf(near, sizeof near, "%s-near.bin", path);
+      snprintf(path, sizeof path, "%s", near);
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+      logf("  cannot write %s: %s", path, strerror(errno));
+      continue;
+    }
+    static uint8_t buf[1u << 20];
+    uint64_t left = end - start, at_addr = start;
+    while (left) {
+      size_t want = left < sizeof buf ? static_cast<size_t>(left) : sizeof buf;
+      if (!read_guest(at_addr, buf, want)) {
+        logf("  %s: stopped at %#llx", path, (unsigned long long)at_addr);
+        break;
+      }
+      if (write(fd, buf, want) != static_cast<ssize_t>(want)) {
+        logf("  %s: write failed", path);
+        break;
+      }
+      at_addr += want;
+      left -= want;
+    }
+    close(fd);
+    if (end - start != s.filesize)
+      logf("ikernel:   %s: %s at %#llx, %llu bytes, only the %llu bytes around %#llx",
+           path, s.name, (unsigned long long)s.vmaddr, (unsigned long long)s.filesize,
+           (unsigned long long)(end - start), (unsigned long long)addr);
+    else
+      logf("ikernel:   %s: %s at %#llx, %llu bytes%s", path, s.name,
+           (unsigned long long)s.vmaddr, (unsigned long long)s.filesize,
+           in_it ? " (the address is here)" : "");
+  }
+}
+
 
 // The dyld's own allocator, seen from the outside. The dyld keeps a pool of memory in
 // a section of its own image (lsl/Allocator.h: the Pool, and the AllocationMetadata that
@@ -1689,8 +1742,15 @@ static void dump_cache_header() {
     logf("  the header says no image list (offset %#x, count %u)", imagesOffset, imagesCount);
     return;
   }
-  uint8_t images[0x1000];
-  if (!read_guest(base + imagesOffset, images, sizeof images)) {
+  // The whole list of images, not the first few: with it any address of the cache can
+  // be named later, without the guest running again.
+  static uint8_t images[4u << 20];
+  const size_t image_bytes = (size_t)imagesCount * 32;
+  if (image_bytes > sizeof images) {
+    logf("  the image list is too long: %zu bytes", image_bytes);
+    return;
+  }
+  if (!read_guest(base + imagesOffset, images, image_bytes)) {
     logf("  cannot read the image list at %#llx", (unsigned long long)(base + imagesOffset));
     return;
   }
@@ -1710,65 +1770,108 @@ static void dump_cache_header() {
     }
   }
 
+  // The list is the same every time it is asked for: it is written out once, not once
+  // for every crash.
+  static bool images_written = false;
+  if (images_written) return;
   fd = open("cache-images.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (fd < 0) {
     logf("  cannot write cache-images.bin: %s", strerror(errno));
     return;
   }
-  if (write(fd, images, sizeof images) != static_cast<ssize_t>(sizeof images))
+  if (write(fd, images, image_bytes) != static_cast<ssize_t>(image_bytes))
     logf("  cache-images.bin: write failed");
   close(fd);
-  logf("  cache-images.bin: %u images at %#llx, first %u bytes", imagesCount,
-       (unsigned long long)(base + imagesOffset), (unsigned)sizeof images);
+  images_written = true;
+  logf("  cache-images.bin: %u images at %#llx, %zu bytes", imagesCount,
+       (unsigned long long)(base + imagesOffset), image_bytes);
 }
 
 // The path of the image of the shared cache the address is in, or nothing: the cache's
 // image list says where every image's code is, and where its path is. A fault in a
 // library of the cache is otherwise only a number, and the number is all the log has.
-static bool cache_image_of(uint64_t pc, uint64_t* mh_out, char* out, size_t cap) {
+// The image of the shared cache the address is in, and where in it the address is.
+//
+// The cache's image list says where every image's code is, and where its path is. The
+// segments of one image are not next to each other: its code is at one end of the cache
+// and its data at the other, so the address has to be looked for in the segments of the
+// image, one segment at a time. A load command of a segment (LC_SEGMENT_64) says: the
+// name at +8, the address in memory at +24, the size in memory at +32, the offset in the
+// file at +40 and the size in the file at +48. The size in memory is the range the
+// segment covers; the size in the file is how much of that range holds code or data.
+struct CacheHit {
+  uint64_t mh = 0;        // the mach header of the image
+  char path[256] = {0};   // the path of the image
+  char seg[17] = {0};     // the name of the segment the address is in
+  uint64_t seg_vmaddr = 0, seg_vmsize = 0, seg_filesize = 0;
+  uint64_t off_in_seg = 0;  // the address - the start of the segment
+  // The images the address lies between, when it is in none of them.
+  uint64_t below = 0, below_path = 0;
+  uint64_t above = 0, above_path = 0;
+};
+
+// The image of the cache the address is in, or nothing. When no image holds the address,
+// the two images it lies between are written down as well: the address is then not in the
+// cache at all, or it is in a part of it that the list of images does not cover.
+static bool cache_image_containing(uint64_t addr, CacheHit* hit) {
   const uint64_t base = loader::g_cache.base;
   if (!base) return false;
   uint32_t images[2];  // imagesOffset, imagesCount
-  if (!read_guest(base + 0x1c0, images, sizeof images) || images[1] > 20000) return false;
+  if (!read_guest(base + 0x1c0, images, sizeof images) || images[1] > 200000) return false;
   for (uint32_t i = 0; i < images[1]; ++i) {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
     if (!read_guest(base + images[0] + i * sizeof info, &info, sizeof info)) return false;
-    if (pc < info.address) continue;
+    if (info.address > addr) {
+      if (!hit->above || info.address < hit->above) {
+        hit->above = info.address;
+        hit->above_path = base + info.path_offset;
+      }
+      continue;
+    }
+    if (!hit->below || info.address > hit->below) {
+      hit->below = info.address;
+      hit->below_path = base + info.path_offset;
+    }
     uint32_t mh[8];  // mach_header_64: magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds
     if (!read_guest(info.address, mh, sizeof mh) || mh[0] != 0xfeedfacf) continue;
     static uint8_t cmds[1u << 16];
     const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
     if (!read_guest(info.address + sizeof mh, cmds, size)) continue;
-    // The address has to be inside ONE segment of the image. The segments of an image of
-    // the cache are not next to each other: its code is at one end of the cache and its
-    // data at the other, so the span from the lowest of them to the highest covers half
-    // of the cache, and the first image of the list answers for every address in it.
-    bool inside = false;
     for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
       uint32_t cmd, len;
       memcpy(&cmd, cmds + at, 4);
       memcpy(&len, cmds + at + 4, 4);
       if (len < 8 || len > size - at) break;
       if (cmd == 0x19 && len >= 72) {  // LC_SEGMENT_64
-        uint64_t vmaddr, vmsize;
+        uint64_t vmaddr, vmsize, filesize;
         memcpy(&vmaddr, cmds + at + 24, 8);
-        memcpy(&vmsize, cmds + at + 40, 8);
-        if (pc >= vmaddr && pc < vmaddr + vmsize) { inside = true; break; }
+        memcpy(&vmsize, cmds + at + 32, 8);
+        memcpy(&filesize, cmds + at + 48, 8);
+        if (addr >= vmaddr && addr < vmaddr + vmsize) {
+          hit->mh = info.address;
+          read_guest_string(base + info.path_offset, hit->path, sizeof hit->path);
+          memcpy(hit->seg, cmds + at + 8, 16);
+          hit->seg_vmaddr = vmaddr;
+          hit->seg_vmsize = vmsize;
+          hit->seg_filesize = filesize;
+          hit->off_in_seg = addr - vmaddr;
+          return true;
+        }
       }
       at += len;
     }
-    if (!inside) continue;
-    read_guest_string(base + info.path_offset, out, cap);
-    if (mh_out) *mh_out = info.address;
-    return true;
   }
   return false;
 }
+
 
 // The paths of all the images of the cache, written out: they are one long run of
 // strings in the cache, and with them any address of the cache can be named later,
 // without the guest running again.
 static void dump_cache_paths() {
+  // The paths are the same every time they are asked for: they are written out once.
+  static bool written = false;
+  if (written) return;
   const uint64_t base = loader::g_cache.base;
   if (!base) return;
   uint32_t images[2];  // imagesOffset, imagesCount
@@ -1803,8 +1906,37 @@ static void dump_cache_paths() {
     left -= want;
   }
   close(fd);
+  written = true;
   logf("ikernel: cache-paths.bin: %llu bytes at %#llx (%u images)",
        (unsigned long long)len, (unsigned long long)(base + lo), images[1]);
+}
+
+// The bytes of the guest at an address, written out: what the guest's own code walks
+// is in them, and a number in the log says nothing of them.
+static void dump_guest_bytes(uint64_t addr, uint64_t len, const char* path) {
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    logf("  cannot write %s: %s", path, strerror(errno));
+    return;
+  }
+  static uint8_t buf[4096];
+  uint64_t left = len, at_addr = addr;
+  while (left) {
+    const size_t want = left < sizeof buf ? static_cast<size_t>(left) : sizeof buf;
+    if (!read_guest(at_addr, buf, want)) {
+      logf("  %s: stopped at %#llx", path, (unsigned long long)at_addr);
+      break;
+    }
+    if (write(fd, buf, want) != static_cast<ssize_t>(want)) {
+      logf("  %s: write failed", path);
+      break;
+    }
+    at_addr += want;
+    left -= want;
+  }
+  close(fd);
+  logf("ikernel:   %s: %llu bytes at %#llx", path, (unsigned long long)len,
+       (unsigned long long)addr);
 }
 
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
@@ -1816,25 +1948,49 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   // Which library of the shared cache the fault is in, when it is in one: the image list
   // says where every image's code is, and where its path is.
   {
-    char path[256];
-    uint64_t mh = 0;
-    if (cache_image_of(m.pc, &mh, path, sizeof path)) {
-      logf("ikernel:   the fault is in the cache image %s", path);
+    CacheHit hit;
+    if (cache_image_containing(m.pc, &hit)) {
+      logf("ikernel:   the fault is in the cache image %s", hit.path);
       // Where in the image: the offset from its header is what the symbol table of the
       // cache is indexed by, so the offset is the number that names the function.
       logf("ikernel:   the image is at %#llx, the fault is %llu bytes into it",
-           (unsigned long long)mh, (unsigned long long)(m.pc - mh));
+           (unsigned long long)hit.mh, (unsigned long long)(m.pc - hit.mh));
+      // Which segment of it: the segments of one image are far apart, so the segment
+      // says where in the library the fault is.
+      logf("ikernel:   the segment is %s at %#llx (%llu bytes in memory, %llu in the file), the fault is %llu bytes into it",
+           hit.seg, (unsigned long long)hit.seg_vmaddr, (unsigned long long)hit.seg_vmsize,
+           (unsigned long long)hit.seg_filesize, (unsigned long long)hit.off_in_seg);
       // Its code and its data, written out: the function that faults is in them, and so is
       // the structure it walks. A number in the log says nothing about either.
-      dump_cache_image_segments(mh, m.pc, path);
+      dump_cache_image_segments(hit.mh, m.pc, hit.path);
+    } else {
+      // The address is in no image of the cache: the two images it lies between say
+      // where it is.
+      char below[256] = {0}, above[256] = {0};
+      if (hit.below_path) read_guest_string(hit.below_path, below, sizeof below);
+      if (hit.above_path) read_guest_string(hit.above_path, above, sizeof above);
+      logf("ikernel:   the fault at %#llx is in no image of the cache", (unsigned long long)m.pc);
+      logf("ikernel:   it lies between the image at %#llx (%s) and the image at %#llx (%s)",
+           (unsigned long long)hit.below, below, (unsigned long long)hit.above, above);
     }
     // The structure the faulting code walks is often in another image: the code of one
     // library, the data of another. Which one says where the structure's fields come from.
     if (m.regs[19]) {
-      char data_path[256];
-      if (cache_image_of(m.regs[19], nullptr, data_path, sizeof data_path))
-        logf("ikernel:   the structure at %#llx is in the cache image %s",
-             (unsigned long long)m.regs[19], data_path);
+      CacheHit sh;
+      if (cache_image_containing(m.regs[19], &sh)) {
+        logf("ikernel:   the structure at %#llx is in the cache image %s, in the segment %s",
+             (unsigned long long)m.regs[19], sh.path, sh.seg);
+        dump_cache_image_segments(sh.mh, m.regs[19], sh.path);
+      } else {
+        logf("ikernel:   the structure at %#llx is in no image of the cache",
+             (unsigned long long)m.regs[19]);
+      }
+      // The bytes of the structure itself, and of the table it points at: what the
+      // guest's own code walks is in them.
+      dump_guest_bytes(m.regs[19], 0x100, "crash-struct.bin");
+      uint64_t table = 0;
+      if (read_guest(m.regs[19], &table, 8) && table)
+        dump_guest_bytes(table, 0x400, "crash-table.bin");
     }
   }
   for (int i = 0; i < 30; i += 4)
