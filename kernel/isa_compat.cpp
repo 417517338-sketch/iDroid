@@ -19,6 +19,7 @@
 #include "lock.h"
 #include "log.h"
 #include "plain_forms.h"
+#include "slice_ops.h"
 #include "vm.h"
 
 namespace idroid::isa_compat {
@@ -383,6 +384,7 @@ static bool slice_family(uint32_t insn) {
     case 0x9ac00000u: case 0x1ac00000u: case 0x11c00000u: case 0x91c00000u:
     case 0x9a000000u: case 0x1a000000u: case 0xda000000u: case 0x5a000000u:
     case 0x9b600000u: case 0x1b600000u:
+    case 0x5ac00000u: case 0xdac00000u:
       return true;
     default:
       break;
@@ -480,6 +482,33 @@ bool emulate_one(ucontext_t* uc) {
         sum = sub ? static_cast<uint32_t>(c) - static_cast<uint32_t>(a) * static_cast<uint32_t>(b)
                   : static_cast<uint32_t>(a) * static_cast<uint32_t>(b) + static_cast<uint32_t>(c);
       if (rd != 31) m.regs[rd] = sum;
+      m.pc += 4;
+      return true;
+    }
+    if (slice_ops::is_cssc(insn)) {
+      // The one-source instructions of the slice that no processor of the host runs
+      // (FEAT_CSSC, of Armv8.7-A): ctz (op 6), cnt (op 7) and abs (op 8), in the 32-bit
+      // space (0x5ac0) and in the 64-bit one (0xdac0). The rest of that space (rbit,
+      // rev16, rev32, rev, clz, cls) is of the base A64 and the host runs it as it is.
+      // ctz counts the trailing zero bits of its source, cnt the bits that are set, and
+      // abs takes the absolute value of it; the 32-bit ones write a 32-bit result.
+      const uint32_t op = slice_ops::opcode(insn);
+      const unsigned rn = slice_ops::source(insn);
+      const unsigned rd = slice_ops::result(insn);
+      const uint64_t src = rn == 31 ? 0 : m.regs[rn];
+      uint64_t value;
+      if (slice_ops::space(insn) >= slice_ops::kSpace64) {
+        if (op == 6) value = slice_ops::ctz64(src);
+        else if (op == 7) value = slice_ops::cnt64(src);
+        else value = slice_ops::abs64(src);
+      } else {
+        const uint32_t x = static_cast<uint32_t>(src);
+        if (op == 6) value = slice_ops::ctz32(x);
+        else if (op == 7) value = slice_ops::cnt32(x);
+        else value = slice_ops::abs32(x);
+      }
+      if (rd != 31) m.regs[rd] = value;
+      g_last_detail = value;
       m.pc += 4;
       return true;
     }

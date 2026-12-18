@@ -59,6 +59,7 @@ HOST_TESTS="
   cputopotest
   iosurfacetest
   plainformtest
+  sliceopstest
   allocchaintest
   regiontest
   commpagetest
@@ -169,6 +170,7 @@ if [ -x "$CXX" ]; then
   link_test cputopotest    tests/host/cputopotest.cpp
   link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
   link_test plainformtest  tests/host/plainformtest.cpp
+  link_test sliceopstest  tests/host/sliceopstest.cpp
   link_test regiontest     tests/host/regiontest.cpp
   link_test commpagetest   tests/host/commpagetest.cpp "$OBJ/commpage.o" "$OBJ/counter.o"
   link_test aiotest        tests/host/aiotest.cpp "$OBJ/bsd_aio.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
@@ -273,6 +275,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/plainformtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/plainformtest.cpp -o build/host/plainformtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/sliceopstest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/sliceopstest.cpp -o build/host/sliceopstest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/regiontest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
