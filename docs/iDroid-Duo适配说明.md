@@ -3894,3 +3894,51 @@ b81/b82 说「写进去的容量读回来是 0」，并把可能列成「写丢�
 
 ★ 只改内核，**不用重装固件**；签名固定，`adb install -r` 直接覆盖安装。
 ★ 本轮的硬指标：SIGSEGV 从 60 降到 **0**。
+
+### 30.8 b83 的日志判读：修复生效，访客活了（2026-12-18 23:04 收集）
+
+包里的 `device.txt` 写着 `iDroid: 0.9-53-gDUO`（= b83）。
+
+| | b81 | **b83** |
+|---|---|---|
+| SIGSEGV | 60（全在 0x181ceea38） | **0** |
+| SIGILL | 0 | **0** |
+| SIGTRAP | 2（lsd 的 brk #1） | **1**（tccd 的 brk #1） |
+| 崩溃报告次数 | 62 | 1 |
+| 固件自检 | 221 nops / 236 returns | 221 nops / 236 returns ✓ |
+
+⇒ **CSSC 立即数的修复是对的**：那 60 次 SIGSEGV 一次也没再出现。
+访客在正常开机（26 个访客文件被执行过：xpcproxy → seld → identityservicesd → locationd
+→ nanoregistryd → securityd → dasd → VirtualAudio.plugin → apsd → keybagd → geod …），
+日志结束时仍在跑（35,928 次陷阱、6,416 次 vm_allocate）。
+
+★ **但这份日志只覆盖了开机后约 41 秒**（23:04:08 → 23:04:49），
+**0 次 IOSurface** ⇒ SpringBoard 还没起来，访客还没开始画界面。
+
+唯一一次异常：`tccd`（pid 79）在 `0x10048bcf4` 执行 `brk #1` → 信号 5 → 进程结束；
+该地址落在**磁盘上那份 dyld** 的映像里（0x100000000 + 0x48bcf4），不在缓存的任何映像里
+⇒ 是 dyld 自己代码里的一个 `brk #1`（assert / `__builtin_trap`），下一轮要查。
+
+### 30.9 ★ 到桌面还差几步（评估）
+
+**已经过去的**：访客不再崩；x1 切片常见的指令都过了（0 次 SIGILL）；
+访客的开机序列正常。
+
+**剩下的**（按依赖顺序）：
+
+| 步 | 还差什么 | 风险 |
+|---|---|---|
+| ① | SpringBoard 起没起 | 只跑了 41 秒，没看到 |
+| ② | 窗口服务器的 CA 层 | 缓存里的 QuartzCore 与已知的不符 ⇒ **窗口服务器走 CPU**（降级路径），CPU 路径有 `CA_DISABLE_ASYNCHRONOUS=1` 的坑 |
+| ③ | IOSurface → 宿主 app 的画面 | 访客 0 次 IOSurface |
+| ④ | 触摸/按键注入 | 上游在 iPhone 14 上验证过 |
+| ⑤ | home-ready 标记 | 上游用访客里的 installer daemon 写 `/private/var/idroid/home-ready` |
+
+**迭代估计：2 轮左右，乐观 1 轮。** 依据是崩溃这一层已清零、开机序列正常，
+剩下的是「等它跑到 SpringBoard」这种时间/顺序问题，而不是缺功能；
+真出问题大概率出在 **CPU 渲染的窗口服务器**。
+
+**下一轮先不用出新 APK**：让 b83 跑满 3–5 分钟，**看屏幕**（启动动画有没有变成 iOS 桌面），
+再收一份完整开机的日志。若确实卡住，b84 加四样纯日志诊断：
+每 10 秒的访客进程表、每个进程最后 3 次 syscall、磁盘 dyld `0x48bcf4` 附近的字节、
+访客与宿主的内存用量。
