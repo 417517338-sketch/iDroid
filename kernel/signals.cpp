@@ -1543,14 +1543,18 @@ static void dump_cache_image_segments(uint64_t mh_addr, uint64_t addr, const cha
     const bool wanted = strncmp(s.name, "__TEXT", 6) == 0 || strncmp(s.name, "__DATA", 6) == 0;
     if (!wanted || !s.filesize || s.filesize >= (64u << 20)) continue;
     const bool in_it = addr >= s.vmaddr && addr < s.vmaddr + s.vmsize;
+    // The address has to be in the part of the segment that holds code or data: the rest
+    // of it is zero fill, and there is nothing to write out there.
+    const bool in_file = addr >= s.vmaddr && addr < s.vmaddr + s.filesize;
     // The text of a big library is not written out whole: only the part around the
     // address is, and the name of the file says that it is a part.
     uint64_t start = s.vmaddr, end = s.vmaddr + s.filesize;
-    if (s.filesize > (4u << 20) && in_it) {
+    if (s.filesize > (4u << 20) && in_file) {
       const uint64_t around = 0x8000;
       start = addr > around && addr - around > s.vmaddr ? addr - around : s.vmaddr;
       end = addr + around < s.vmaddr + s.filesize ? addr + around : s.vmaddr + s.filesize;
     }
+    if (end <= start) continue;
     char path[192];
     snprintf(path, sizeof path, "%s-%s.bin", tag, s.name[2] ? s.name + 2 : "seg");
     if (end - start != s.filesize) {
