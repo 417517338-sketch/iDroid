@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b84</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b85</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -31,75 +31,68 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b84</h1>
-<p class="sub"><b>访客已经走到 SpringBoard 了</b>：b83 的第二份日志里 SpringBoard 起来了（pid 29），
-随后死于一个未捕获的 Objective-C 异常——<b>相机隐私指示器</b>的名字 Core Animation 不认。
-而根子不在我们：<b>x1 的缓存一块补丁都没打</b>。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b85</h1>
+<p class="sub"><b>b84 的假设被 b84 的日志推翻了</b>：那个上游的
+<code>CA_DISABLE_ASYNCHRONOUS=1</code> 确实送到了每个访客程序，SpringBoard 却在<b>一字不差</b>的
+同一个异常上死。真正的死因是 <b>Core Animation 说「Camera」这个名字不合法</b>——
+平台给它的<b>名字表是空的</b>。</p>
 
-<div class="ok"><b>与 b72–b83 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b84.apk</code><br>
-<b>不用重装固件</b>（b84 只改内核）。</div>
+<div class="ok"><b>与 b72–b84 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b85.apk</code><br>
+<b>不用重装固件</b>（b85 只改内核）。</div>
 
 <h2>这一轮的关键数字</h2>
 <table>
-<tr><th></th><th>b81</th><th>b83</th></tr>
-<tr><td>SIGSEGV</td><td>60</td><td><b>0</b></td></tr>
-<tr><td>SIGILL</td><td>0</td><td><b>0</b></td></tr>
-<tr><td>日志</td><td>3.8 MB</td><td><b>5.0 MB（完整开机）</b></td></tr>
-<tr><td>访客走到</td><td>崩溃循环</td><td><b>SpringBoard 起来了</b></td></tr>
+<tr><th></th><th>b81</th><th>b83</th><th>b84</th></tr>
+<tr><td>SIGSEGV</td><td>60</td><td><b>0</b></td><td><b>0</b></td></tr>
+<tr><td>SIGILL</td><td>0</td><td><b>0</b></td><td><b>0</b></td></tr>
+<tr><td>那个环境变量</td><td>—</td><td>没设</td><td><b>设了（无用）</b></td></tr>
+<tr><td>SpringBoard</td><td>没到</td><td>死于 CASecureIndicatorLayerInvalidName</td><td><b>死于同一句</b></td></tr>
 </table>
 
-<h2>SpringBoard 怎么死的</h2>
-<pre>CoreFoundation's message: *** Terminating app due to uncaught exception
-  'CASecureIndicatorLayerInvalidName', reason: 'Invalid indicator name Camera' ***
-First throw call stack: (0x180683068 0x18040f854 0x1806fbcac 0x1843e43fc
-  0x18433c378 0x184281d34 0x184281e30 0x184281e30 0x184281e30 0x184281e30
-  0x184281e30 0x18427eb80 0x18427c014 0x18427c710 0x1848730ec …)</pre>
-<p>用缓存的映像表把每一帧定名：<b>UIKitCore → QuartzCore（Core Animation）→ CoreFoundation →
-libobjc → libc++abi → terminate → abort()</b>。栈里 QuartzCore 那一段重复 5 次，反汇编出来是
-「在一张链表上找 surface」的循环。</p>
+<h2>★ 真相：名字表是空的</h2>
+<p>异常还是那句：<code>*** Terminating app due to uncaught exception
+'CASecureIndicatorLayerInvalidName', reason: 'Invalid indicator name Camera' ***</code>。
+反汇编 CoreAnimation 里判断名字的那处代码（x1 缓存，QuartzCore + 0x185150）：</p>
+<pre>ldr  x8, [x8, #0xa98]   ; 平台那张名字表的指针
+cbz  x8, → CA 自己那份名单   ; 表没有时走这条
+bl   &lt;查表&gt;              ; 表有时走这条：查表，答案在 w0
+...
+adrp x2, ...             ; CA 自己那份名单：四个名字
+  Microphone  MicrophoneAccessibility  Camera  FaceID</pre>
+<p>⇒ 表<b>非空</b>（所以走了查表那条路），而查表说「Camera」不认 ⇒ <b>表里没有 Camera</b>。</p>
+<p>崩溃前 1600 行，访客打开了 ExclaveOS cryptex 里的两个目录：</p>
+<pre>ikernel: open /private/preboot/Cryptexes/ExclaveOS/.../SILManagerAssets.framework/
+ikernel: open /private/preboot/Cryptexes/ExclaveOS/.../SILManagerComponent.framework/secureindicatorassets/</pre>
+<p>两行后面都<b>没有</b> <code>failed</code>（内核解析失败会打）⇒ 目录在，里面却没有资产文件。
+⇒ 表的来源是 <b>ExclaveOS cryptex 的 secure indicator assets</b>，
+而我们的固件表里 Duo 只有 System 卷与 OS cryptex，<b>没有 ExclaveOS 那个</b>。</p>
 
-<h2>★ 根子：x1 的缓存一块补丁都没打</h2>
-<pre>// tools/fwprep/cache.go, selectCodePatches():
-if bytes.HasPrefix(magic, []byte("dyld_v1arm64ex")) {
-    activePatches = nil      // ← Duo 的缓存：所有补丁都不打
-    return
-}</pre>
-<p>上游为「没有 GPU」准备的整套补丁（QuartzCore 走 CPU 渲染器、CAMetalContextCreate 立刻返回 NULL、
-push_surface 的断言、CoreImage 用 SWContext、chronod 的重试预算、PencilKit、PosterBoard …）
-<b>全是按 iPhone 14 缓存的地址写的</b>，而 x1 的布局不同 ⇒ <b>一条也不打</b>。
-⇒ 访客把上游在 iPhone 14 上早已解决过的每一个「没有 GPU」的坑原样踩了一遍。</p>
-<p>内核自己的 <code>restore_metal_compositor()</code>（把 Metal 合成器放回去）也是按 iPhone 14 的地址 ⇒
-对 Duo 失败 ⇒ 日志里那句 <code>the cache's QuartzCore is not the one known: the window server stays on the CPU</code>。</p>
+<h2>b85 改的：内核在缓存里改那三处字</h2>
+<p>内核在把缓存映射进来之后，改<b>自己那份页</b>里的三处字（0x1843e517c = QuartzCore + 0x18517c）：</p>
+<pre>改前                          改后
+1400001f  b    &lt;站点+0x7c&gt;    3100041f  cmn  w0, #1        ; 表不认这个名字（-1）？
+12800000  mov  w0, #-1        540003c1  b.ne &lt;站点+0x7c&gt;   ; 认得：它的答案就是类型
+1400001d  b    &lt;站点+0x7c&gt;    14000001  b    &lt;站点+0xc&gt;    ; 不认：去问 CA 自己那份名单</pre>
+<p>语义只变一处：<b>平台表里没有的名字，再去 CA 自己的名单里找一次</b>；
+两边都没有 ⇒ 照旧抛异常。编码由 clang 21 判定（<code>cmn w0,#1</code> = 0x3100041F）。</p>
+<p>站点<b>按形状找，不按地址</b>：那三个字 ＋ 前面那个 <code>bl</code> ＋ 后面那个 <code>adrp</code>；
+在 x1 缓存的 QuartzCore 全文（4,673,232 B）里只出现一次。别的缓存的 CA 不是这个形状，就一个字也不改。</p>
 
-<h2>上游早就知道这条崩溃，解法现成</h2>
-<p>上游自己的注释：<i>「Drawn on the CPU … can abort backboardd ("found != slist->end ()", push_surface,
-ogl-context.cpp, under CA::OGL::AsynchronousNode::retain_surface) … Without Core Animation's
-asynchronous layers the path is not taken.</i>」⇒ 解法是 <code>CA_DISABLE_ASYNCHRONOUS=1</code>。</p>
-<p><b>但它没生效</b>：app 只在「它以为访客走 CPU」时设它，而那个「以为」来自宿主 GPU 的选项，
-不是内核的事实 ⇒ <b>b84 让内核来设</b>：内核是唯一知道「访客走 CPU」的人。</p>
-
-<h2>b84 改的</h2>
-<ol>
-<li><b>kernel/loader</b>：新增 <code>loader::g_cpu_compositor</code>（窗口服务器走 CPU 时为真）。</li>
-<li><b>kernel/proc.cpp</b>：<code>guest_env()</code> 在它为真时给<b>每个</b>访客程序加
-    <code>CA_DISABLE_ASYNCHRONOUS=1</code>（app 已设过就不重复）。</li>
-</ol>
-
-<h2>下一轮（b85）的那件大事</h2>
-<p><b>给 x1 缓存做一份补丁</b>——按内容找站点，不按地址。已找到一个样板：x1 的
-<code>push_surface</code> 断言在 <b>0x1842da9a4</b>（<code>mov w2, #0x51d</code> = 1309 行 +
-<code>bl __assert_rtn</code>；字符串 "ogl-context.cpp" 在 0x18468c8e2）。
-更省事的路子是让内核在加载缓存后按模式扫自己的那份页，改访客的页副本——那样连固件都不用重装。</p>
+<h2>下一轮</h2>
+<p>若仍死于同一句异常 ⇒ 那四个名字里其实没有「Camera」，下一步是改<b>抛异常那一处</b>（让 CA 拿着 -1 继续）。
+再往后是两件大事：<b>x1 缓存的 no-GPU 补丁集</b>（CA 走 Metal 路径而无 Metal 设备，
+后面还会撞 <code>push_surface</code> 的断言，x1 的断言在 0x1842da9a4），
+以及<b>把 ExclaveOS cryptex 装进根</b>——那才是病根，b85 的补丁是绕开它。</p>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b84）</span></a>
-  <a href="IDuo-v0.8-b84.apk"><b>IDuo-v0.8-b84.apk</b><span>APK · 0.9-54-gDUO / 233 · 与 b72–b83 同签名</span></a>
-  <a href="IDuo-v0.8-b83.apk"><b>IDuo-v0.8-b83.apk</b><span>上一版（b83）· 0.9-53-gDUO / 232 · 同签名</span></a>
-  <a href="交接_b84.md"><b>交接_b84.md</b><span>这一版：SpringBoard 的死因、x1 缓存没打补丁的证据、b85 的做法</span></a>
-  <a href="交接_b83.md"><b>交接_b83.md</b><span>上一版：CSSC 立即数的位域（60 次 SIGSEGV 的根因）</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 30.10/30.11 节 = 这一轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b84.patch"><b>idroid-duo-v0.9-min-b84.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b85）</span></a>
+  <a href="IDuo-v0.8-b85.apk"><b>IDuo-v0.8-b85.apk</b><span>APK · 0.9-55-gDUO / 234 · 与 b72–b84 同签名</span></a>
+  <a href="IDuo-v0.8-b84.apk"><b>IDuo-v0.8-b84.apk</b><span>上一版（b84）· 0.9-54-gDUO / 233 · 同签名</span></a>
+  <a href="交接_b85.md"><b>交接_b85.md</b><span>这一版：名字表为什么是空的、那三处字、b86 怎么办</span></a>
+  <a href="交接_b84.md"><b>交接_b84.md</b><span>上一版：SpringBoard 的死因与 x1 缓存没打补丁的证据</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 31 节 = 这一轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b85.patch"><b>idroid-duo-v0.9-min-b85.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>
   <a href="triage.sh"><b>triage.sh</b><span>日志包自检：包里有什么、关键行在哪</span></a>

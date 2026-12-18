@@ -4057,3 +4057,97 @@ b83 日志第 62420 / 67969 行）。
 ★ 下次收日志时宿主 logcat 会一起进包（`logcat.txt`）⇒ 找 `VibratorManagerService` / `vibrator`
 条目即可分清是系统还是 app；若是 app，最像「1 秒一次」的是 `WatchCase` 的 `CLOCK_TICK`
 （`WatchCase.java:696`，表冠惯性滑动的每个刻度）。
+
+### 31. b85：CA 说「Camera」这个名字不合法 ⇒ 内核改 CA 判断名字的那三处字
+
+#### 31.1 b84 的假设被 b84 的日志证伪
+
+b84 的日志（2026-12-19 07:33 收到，41,820 行，两次开机）：
+
+* `ikernel: CA_DISABLE_ASYNCHRONOUS=1 is given to the guest's programs`（第 12 行、12273 行）
+  ⇒ **变量确实送到了每个访客程序**；
+* 崩溃计数：signal 11 = 0、signal 4 = 0、signal 5 = 6、abort = 2；
+* SpringBoard 仍死在同一处（pid 28，pc 0x187e07b44），异常原文一字不差：
+  `*** Terminating app due to uncaught exception 'CASecureIndicatorLayerInvalidName', reason: 'Invalid indicator name Camera' ***`。
+
+⇒ **`CA_DISABLE_ASYNCHRONOUS=1` 与这条崩溃无关**，b84 的思路在此证伪。
+
+#### 31.2 ★★★ 真相：CoreAnimation 拒绝这个名字
+
+抛异常处在 **QuartzCore + 0x1843fc**（x1 缓存 0x1843e43fc），调用它的是同一个镜像的 + 0xdc378；
+再往里是 + 0x21d34 与 + 0x21e30（同一循环体走了 5 次）、+ 0x1eb80、+ 0x1c014、+ 0x1c710，
+然后是 **UIKitCore + 0x19e0ec** ⇒ CoreFoundation ×4 ⇒ GraphicsServices + 0xf24 ⇒ UIKitCore + 0xb65bc
+⇒ **SpringBoard + 0x23b6d4**（起头的那个）。
+
+名字的检查在 **QuartzCore + 0x185150**（0x1843e5150）：
+
+| 指令 | 意思 |
+|---|---|
+| `ldr x8, [x8, #0xa98]` | 平台那张**名字表**的指针（0x1E1F6EA98） |
+| `cbz x8, → 名单` | 表**没有**时，走 CA 自己那份名单 |
+| `bl <查表>` | 表**有**时：查表，答案在 w0 |
+| 名单的四处 `isEqualToString:` | 四个名字，各有一个类型（0/1/2/3） |
+| 不在名单上 | 返回 -1 |
+
+CA 的 cstring 里那四个名字是连着排的：`Microphone`(0x18468d165)、`MicrophoneAccessibility`(0x18468d170)、
+**`Camera`(0x18468d188)**、`FaceID`(0x18468d1f2)，旁边就是 `privacyIndicatorType`、`glyphScale`。
+
+⇒ **表非空（所以走了查表那条路），而查表说「Camera」不认 ⇒ 表里没有 Camera。**
+
+#### 31.3 ★★ 表为什么是空的
+
+崩溃前 1600 行，访客打开了 ExclaveOS cryptex 里的两个目录（内核记下所有含 `/private/preboot` 的 open）：
+
+```
+ikernel: open /private/preboot/Cryptexes/ExclaveOS/System/ExclaveKit/System/Library/PrivateFrameworks/SILManagerAssets.framework/
+ikernel: open /private/preboot/Cryptexes/ExclaveOS/System/ExclaveKit/System/Library/Frameworks/SILManagerComponent.framework/secureindicatorassets/
+```
+
+两行后面都没有 `: failed`（解析失败内核会打，kernel/bsd.cpp:312）⇒ **目录在**，但里面没有资产文件。
+
+⇒ 表的来源是 **ExclaveOS cryptex 的 secure indicator assets**；我们的固件表（tools/fwprep/install.go:59）
+里 Duo 只有 System 卷（`141-28898-100.dmg.aea`）与 OS cryptex（`141-28400-104.dmg.aea`），**没有 ExclaveOS 那个**
+⇒ 表是空的 ⇒ 每个名字都不合法 ⇒ SpringBoard 每次启动都死在同一句。
+
+#### 31.4 b85 改的：内核在缓存里改那三处字
+
+改动在 **0x1843e517c**（= QuartzCore + 0x18517c），内核在缓存映射好之后改**自己那份页**（和 fast-svc 同一套机制）：
+
+```
+改前                          改后
+1400001f  b    <站点+0x7c>    3100041f  cmn  w0, #1        ; 表不认这个名字（-1）？
+12800000  mov  w0, #-1        540003c1  b.ne <站点+0x7c>   ; 认得：它的答案就是类型
+1400001d  b    <站点+0x7c>    14000001  b    <站点+0xc>    ; 不认：去问 CA 自己那份名单
+```
+
+编码由 clang 21 判定（NDK r29）：`cmn w0,#1` = 0x3100041F、`b.ne` = 0x540003C1、`b` = 0x14000001。
+
+语义只变一处：**平台表里没有的名字，再去 CA 自己的名单里找一次**；两边都没有 ⇒ 照旧抛异常。
+
+站点**按形状找，不按地址**（`kernel/secure_indicator.h`）：那三个字 ＋ 前面那个 `bl` ＋ 后面那个 `adrp`；
+在 x1 缓存的 QuartzCore 全文（4,673,232 B）里只出现一次，已离线核对。别的缓存的 CA 不是这个形状就一字不改。
+
+#### 31.5 单测
+
+`tests/host/secureindicatortest.cpp`（13 条）：形状对了找得到；缺 `bl`、缺 `adrp`、字被换过都找不到；
+新旧分支的目标（+0x7c 与 +0xc）；条件的 ne；`cmn w0,#1` 的编码。
+
+```
+c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti tests/host/secureindicatortest.cpp -o build/host/secureindicatortest
+./build/host/secureindicatortest
+```
+
+#### 31.6 b85 的交付
+
+| 东西 | 值 |
+|---|---|
+| 版本名 / 版本号 | 0.9-55-gDUO / 234 |
+| APK | `IDuo-v0.8-b85.apk`，md5 `d2ffd12bb1a56f08586d072865e051fc`，26,711,699 字节 |
+| 补丁 | `idroid-duo-v0.9-min-b85.patch`（基线 upstream v0.9 = aece28c） |
+| 仓库提交 | `243b74a`（内核改动；文档在同一补丁里） |
+| 固定下载地址 | https://www.chsrus.com/iDroid-Duo/IDuo-latest.apk |
+| 资料空间 | /iDroid-Duo/ |
+
+★ 只改内核，**不用重装固件**；签名固定，`adb install -r` 直接覆盖安装。
+★ 本轮的硬指标：**SpringBoard 不再死于 `CASecureIndicatorLayerInvalidName`**。
+★ 若仍死于同一句异常 ⇒ 那四个名字里没有 "Camera"，下一步是改抛异常那一处（见交接_b85.md 第 13 节）。
