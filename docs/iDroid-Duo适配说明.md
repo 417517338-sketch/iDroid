@@ -3441,3 +3441,112 @@ cmp x9, x14              ; 比键
 崩溃前那次调用是 `bl 0x181cf83f0`（访客自己的 csops），最后一次系统调用也是 **csops**。
 
 ⇒ 下一轮：先用 26.6 的新诊断（崩溃在缓存里的哪个库）定名，再定函数与结构体。
+
+
+## 27. b79：b78 日志的判读（崩溃模型被算术证明）与标准 PAC 族的缺口（2026-12-18）
+
+### 27.1 这一轮的起点：b78 的日志
+
+b78 修掉 40 次 SIGILL 之后，日志里只剩三类崩溃：
+
+| 类别 | 次数 | 位置 |
+|---|---|---|
+| SIGSEGV | 56 | 全部 `0x181ceea38`，全部在 `/usr/lib/libobjc.A.dylib` |
+| SIGTRAP | 15 | `0x181e73258` ×14、`0x187e07b44` ×1 |
+| SIGILL | 1 | `0x101fbc0e4`（locationd） |
+
+固件确实重准备了：`fwprep.log` 的 mtime = 2026-12-18 14:43:26，
+自检那行是 `221 nops / 236 returns`（与预测分毫不差）。
+
+### 27.2 ★ 日志里的 `insns before/after` 会被别的线程的输出插断
+
+b78 日志里 `insns before @0x181cee9b8:` 这个块**中间插进了**另一段输出
+（`the image table on the disk, the first words`）。
+任何「按行取词」的解析器都会把**别处的字**当成这个块的指令
+⇒ 之前解出来的函数有一半是错的。
+
+**规则**：
+
+* 只有 `insns @<pc>:` 那一行（**同一行**的 8 个字）可信；
+* `insns before/after` 只有在**没有交错**的那一段才可信。
+
+⇒ 这直接决定了 b79 的做法：**导出字节，不打指令**。
+
+### 27.3 ★ 56 次 SIGSEGV：模型被算术证明
+
+可信的那 8 个字 + 没被打断的前 16 条，给出：
+
+    0x181ceea08  ldr   x8, [x19]            ; 表基址
+    0x181ceea10  ldr   w10, [x19, #0x10]    ; 容量
+    0x181ceea18  ldr   x9, [x20]            ; 键
+    0x181ceea1c  lsr   x11, x9, #9
+    0x181ceea20  eor   w12, w11, w9         ; hash = key ^ (key>>9)
+    0x181ceea24  sub   w11, w10, #1         ; 掩码 = 容量 - 1
+    0x181ceea28  and   w12, w11, w12        ; 槽号 = hash & 掩码
+    0x181ceea2c  mov   w10, #0x18           ; 24 字节一个槽
+    0x181ceea30  umull x10, w12, w10
+    0x181ceea34  add   x10, x8, x10
+    0x181ceea38  ldr   x14, [x10]           ; ← 崩在这里
+
+**槽地址 = 表基址 + ((key ^ (key>>9)) & (容量-1)) × 24**
+
+把 56 次崩溃的寄存器代进去（复核脚本 `scripts/x1/verify_hash.py`）：
+
+| 崩溃 | 表基址 | 容量 | 算出的槽地址 | 日志里的故障地址 |
+|---|---|---|---|---|
+| containermanagerd_system | 0xa80c20dc0 | 0 | 0x14908d7888 | 0x14908d7888 |
+| containermanagerd | 0xa80c30320 | 0 | 0x14908e6de8 | 0x14908e6de8 |
+| usernotificationsd | 0xa80c5c210 | 0 | 0x15b4cd4720 | 0x15b4cd4720 |
+| wifid | 0xa80cd7290 | 0 | 0x20db3c5000 | 0x20db3c5000 |
+
+**56/56 逐位相等**；每一条的 `x24 == key>>9` 也全部吻合。
+
+**结论**：
+
+1. 表的**容量字段恒为 0** ⇒ 掩码 = `0xffffffff` ⇒ 槽号可达 40 亿
+   ⇒ 槽地址跑到表外约 100 GB ⇒ 未映射 ⇒ SIGSEGV。
+2. b77 时同一字段是 `0x14908d7858`（纳秒时间戳）⇒ **那块内存从来没被初始化过**。
+3. 表基址每次不同（堆区 0xa8…），而**结构体地址恒为 0x1edfc5bc0**（缓存的数据区）
+   ⇒ 它是一个**全局**，表指针每进程各自。
+   ⇒ 病根：**这个全局哈希表从来没有被正确初始化**。
+
+### 27.4 ★ 那 1 次 SIGILL：标准 PAC 族没有软件模拟
+
+* `0x101fbc0e4` **不在共享缓存里**（b78 没打出 "the fault is in the cache image"），
+  也不在磁盘 dyld 里（磁盘 dyld 在 0x104000000）。
+* 日志里访客打开过 `/private/preboot/Cryptexes/OS/usr/lib/libobjc-trampolines.dylib`
+  ⇒ **就是它**（objc 跳板库，从 cryptex 单独加载）。
+* **关键证据**：这个映像的页**没有被改写** —— `dac10a30`(pacda)、`dac10110`(pacia) 仍是原样
+  （缓存里的同类指令早被改成 nop）。
+* **代码里的缺口**：`kernel/isa_compat.cpp` 的 `emulate_one()` 只软件模拟了
+  PAuth3 的 M/Z 变体（0xdac18xxx–0xdac1fxxx），
+  **标准的 PACIA/PACDA/AUTIA/AUTDA 族（0xdac10000–0xdac17fff）没有**；
+  `slice_family()` 也没算它。而 `plain_forms.h` 说这一族的普通形式是 **NOP**。
+  ⇒ **其余每个 x1 族在软件模拟里都有份，唯独这一族没有** ⇒ 页改不了时直接崩。
+
+### 27.5 b79 的改动
+
+**诊断**（`kernel/signals.cpp`、`app/src/dev/idroid/panel/LogShare.java`）：
+
+1. 崩溃所在的缓存映像**整个导出**：`__TEXT` / `__DATA` → `crash-<映像名>-TEXT.bin`
+   / `crash-<映像名>-DATA.bin`（每个 < 64 MB），并打出段地址、大小、故障点是否在此段。
+2. 打出**故障地址在映像内的偏移**（用来对缓存符号表定名）。
+3. 打出**结构体属于哪个映像**（`the structure at %#llx is in the cache image %s`）。
+4. 指针 dump 扩到 `{8,9,10,11,19,20,21,22,23,26}`。
+5. SIGILL 时**在任何改写之前**打印处理器拒绝的那个字
+   （`the instruction at %#llx is %08x`）——b78 日志里看到的可能是**已被改写过的**字。
+6. app 收集 `crash-*.bin`。
+
+**修补**（`kernel/isa_compat.cpp`）：
+
+* **普通形式是 NOP 的指令**，页改不了也**直接跳过**（语义与静态改写一致）；
+* **标准 PAC 族**（0xdac10000–0xdac17fff）⇒ NOP；
+* **寄存器形式的返回**（RETAASPPCR / RETABSPPCR）⇒ 跳 **X30**；
+* `slice_family()` 把标准 PAC 族算进去 ⇒ 族里别的指令跳过并记账，不让访客死。
+
+### 27.6 下一轮要回答的
+
+1. `0x1edfc5bc0` 属于哪个映像？⇒ 那个哈希表是谁、初始化在哪一步被跳过。
+2. 离线读 `crash-libobjc.A.dylib-TEXT.bin` ⇒ 读出 24 字节槽的查表函数，
+   以及那两处 `brk #1` 断言的是什么。
+3. 那 1 次 SIGILL 是不是真的没了；还在的话日志会直接给出那个字。
