@@ -79,7 +79,10 @@ func TestX1Census(t *testing.T) {
 							w := le.Uint32(b[off:])
 							words++
 							switch {
-							case w&newRetMask == newRetA || w&newRetMask == newRetB:
+							case w&newRetMask >= newRetALow && w&newRetMask <= newRetAHigh:
+								counts["PAuth_LR return"]++
+						case w&newRetMask >= newRetBLow && w&newRetMask <= newRetBHigh:
+								counts["PAuth_LR authentication"]++
 								counts["PAuth_LR return"]++
 							case w&pacAutMMask >= pacAutMLow && w&pacAutMMask < pacAutMHigh:
 								counts["PAuth3 M/Z"]++

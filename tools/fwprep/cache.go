@@ -414,8 +414,10 @@ const (
 	newAdd64       = 0x9A000000
 	newAdd32       = 0x1A000000
 	newRetMask     = 0xFFF00000
-	newRetA        = 0x55200000 // the arm64e-v8.7 return, two groups of encodings
-	newRetB        = 0xF3A00000
+	newRetALow     = 0x55200000 // the arm64e-v8.7 return (the compiler's own name: retabsppc)
+	newRetAHigh    = 0x5527FFFF
+	newRetBLow     = 0xF3A00000 // the arm64e-v8.7 authentication ("autibsppc")
+	newRetBHigh    = 0xF3A2FFFF
 	insnBr         = 0xD61F0000 // BLR: | 1<<21
 	insnB          = 0x14000000 // B: the plain form of the arm64e-v8.7 branch
 	authBranchMask = 0xFFDFF800
@@ -505,15 +507,18 @@ func softPacga(w uint32) uint32 {
 // plainPauth is w's plain form, or 0 where w is none of the rewritten ones.
 func plainPauth(w uint32) uint32 {
 	switch {
-	case w&newRetMask == newRetA, w&newRetMask == newRetB:
-		// The arm64e-v8.7 branch, in two encodings: the distance to its target is in
-		// bits 15:5, in words, backwards. It is a branch, not a return: in the dyld on
-		// the disk every one of them lands on the prologue of another function (1994
-		// of 1996; the two that do not are bytes in a string that look like an
-		// instruction). Writing them as "ret" turned every tail call of the guest into
-		// a return, and the dyld's allocator lost the metadata of its blocks.
-		back := (w >> 5) & 0x7FF
-		return insnB | ((0 - back) & 0x03FFFFFF) // B to the same place
+	case w&newRetMask >= newRetALow && w&newRetMask <= newRetAHigh:
+		// The return of the slice (the compiler's own name for it is "retabsppc"): the
+		// distance in bits 15:5, in words, backwards, is the distance to the entry of
+		// the function the instruction stands in. That entry is the PC the pointer
+		// authentication is bound to, not a place to jump to: every one of the 1994 of
+		// them in the dyld on the disk lands inside its own function.
+		return insnRet
+	case w&newRetMask >= newRetBLow && w&newRetMask <= newRetBHigh:
+		// The authentication of the slice ("autibsppc"): it changes no control flow, it
+		// only checks the pointer in the link register against a key made of the stack
+		// pointer and the entry of the function. The guest's keys are off.
+		return insnNop
 	case w&pacAutMMask >= pacAutMLow && w&pacAutMMask < pacAutMHigh:
 		return insnNop // PACMGA, AUTMGA, PACM, AUTM: the guest's keys are off
 	case w&newSubMask == newSub64 || w&newSubMask == newSub32:

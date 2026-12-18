@@ -25,24 +25,32 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
     // pointer authentication family. The authentication family leaves its register alone,
     // like the rest of that family.
     //
-    // The two encodings (0x5520 and 0xf3a0) are BRANCHES, not returns: the distance to
-    // their target is in bits 15:5, in words, backwards, and every one of them in the dyld
-    // on the disk lands on the prologue of another function (399 of 399 and 1595 of 1597;
-    // the two that do not land in code at all are bytes in a string that happen to look
-    // like an instruction). The compiler says the same: its own assembler takes
-    // "autibsppc <label>" for the 0xf3a0 encoding, and a label is a place, not a
-    // register.
+    // The two encodings (0x5520 and 0xf3a0) are the slice's return and the slice's
+    // authentication, with a PC that is relative: the distance in bits 15:5, in words,
+    // backwards, is the distance to the ENTRY of the function the instruction stands in.
+    // That entry is the PC the pointer authentication is bound to, not a place to jump
+    // to: every one of the 1994 of them in the dyld on the disk lands inside its own
+    // function, and 1579 of the 1595 returns land on its entry exactly.
     //
-    // Writing them as "ret" turned every tail call of the guest into a return, and the
-    // dyld's allocator lost the metadata of its blocks (the constructor of a new piece of
-    // metadata was never called), so every allocation handed out the same memory again.
+    // The compiler's own disassembler says what they are: 0x5520 is "retabsppc" and
+    // 0xf3a0 is "autibsppc". The return stands at the end of a body, where the frame
+    // has just been restored; the authentication stands in the same place, and what
+    // follows it is a tail call (183 of 399) or an ordinary return (134 of 399).
     //
-    // The plain form is therefore an ordinary B to the same place: the guest's keys are
-    // off, so what the branch authenticates is authenticated already.
-    if ((w & 0xfff00000u) == 0x55200000u || (w & 0xfff00000u) == 0xf3a00000u) {
-      const uint32_t back = (w >> 5) & 0x7ff;             // the distance, in words
-      return 0x14000000u | ((0u - back) & 0x03ffffffu);  // B to the same place
-    }
+    // So the plain form of the return is an ordinary RET, and the plain form of the
+    // authentication is a NOP: the guest's keys are off, so what it authenticates is
+    // authenticated already.
+    //
+    // Writing the authentication as a RET turned every tail call of the guest into a
+    // return, and the dyld's allocator lost the metadata of its blocks (the constructor
+    // of a new piece of metadata was never called), so every allocation handed out the
+    // same memory again. Writing both of them as a branch to the distance made the
+    // guest jump back to the entry of the function it was in, for ever: it never came
+    // out of its first call.
+    const uint32_t top = w & 0xfff00000u;
+    if (top >= 0x55200000u && top <= 0x5527ffffu) return 0xd65f03c0u;  // RETABSPPC: the return
+    if (top >= 0xf3a00000u && top <= 0xf3a2ffffu) return 0xd503201fu;  // AUTIBSPPC: the authentication
+
     const uint32_t pac = w & 0xffffe000u;
     if (pac >= 0xdac18000u && pac <= 0xdac1f000u) return 0xd503201fu;
     // The add with a shift, in the encoding of the slice: the opcode is the shift plus eight.

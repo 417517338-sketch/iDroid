@@ -54,18 +54,19 @@ constexpr Case kPauth[] = {
 };
 
 constexpr Case kArm64eV87[] = {
-    // The two encodings of the new branch: they jump to a place, so the plain form is a
-    // branch to the same place. The distances come from the compiler's own assembler
-    // (clang -march=armv8.7-a+pauth-lr): autibsppc 0 is 0xf3a0001f, autibsppc -4 is
-    // 0xf3a0003f, autibsppc -8 is 0xf3a0005f, autibsppc -16 is 0xf3a0009f.
-    {"the new branch (0xf3a0), to the same place", 0xf3a0001fu, 0x14000000u},
-    {"the new branch (0xf3a0), -4 words", 0xf3a0003fu, 0x17ffffffu},
-    {"the new branch (0xf3a0), -8 words", 0xf3a0005fu, 0x17fffffeu},
-    {"the new branch (0xf3a0), -16 words", 0xf3a0009fu, 0x17fffffcu},
-    {"the new branch (0x5520), -41 words", 0x5520053fu, 0x17ffffd7u},
-    {"the new branch (0x5523)", 0x55230c3fu, 0x17ffff9fu},
-    {"the new branch (0xf3a0)", 0xf3a0045fu, 0x17ffffdeu},
-    {"the new branch (0xf3a2)", 0xf3a2f2ffu, 0x17fff869u},
+    // The slice's return (0x5520, the compiler's own name for it is "retabsppc") and
+    // the slice's authentication (0xf3a0, "autibsppc"). The distance in bits 15:5 is
+    // the entry of the function the instruction stands in: the PC the pointer
+    // authentication is bound to, not a place to jump to. So the return is an ordinary
+    // RET and the authentication a NOP.
+    {"the slice's return (0x5520)", 0x5520035fu, 0xd65f03c0u},
+    {"the slice's return (0x5520), another distance", 0x5520053fu, 0xd65f03c0u},
+    {"the slice's return (0x5523)", 0x55230c3fu, 0xd65f03c0u},
+    {"the slice's authentication (0xf3a0)", 0xf3a0001fu, 0xd503201fu},
+    {"the slice's authentication (0xf3a0), another distance", 0xf3a0003fu, 0xd503201fu},
+    {"the slice's authentication (0xf3a0), a third distance", 0xf3a0045fu, 0xd503201fu},
+    {"the slice's authentication (0xf3a2)", 0xf3a2f2ffu, 0xd503201fu},
+    {"the slice's return (0x5523)", 0x55230c3fu, 0xd65f03c0u},
     {"the add with a shift (new encoding)", 0x9a082149u, 0x8b080149u},
     {"the add with a shift (new encoding, 32 bits)", 0x1a082149u, 0x0b080149u},
     {"the subtract with a shift (new encoding)", 0xda042063u, 0xcb040063u},

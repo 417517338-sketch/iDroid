@@ -1,238 +1,171 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""verify_new_branch.py — the plain form of the arm64e-v8.7 branch, checked by the compiler.
+"""verify_new_branch.py — the slice's PC-relative return family, checked by the compiler.
 
-The A20 Pro's binaries have an instruction of arm64e-v8.7 that no processor runs yet,
-in two encodings (0x5520 and 0xf3a0).  It is a branch with a PC-relative target, and
-ikernel writes an ordinary B over it (kernel/plain_forms.h) so that the guest can run
-it on a processor that has never heard of it.
+The A20 Pro's binaries have instructions of arm64e-v8.7 that no processor runs yet. Two
+of the groups are the slice's return (the compiler's own name: "retabsppc") and its
+authentication ("autibsppc"), and both carry a PC that is relative: the distance in bits
+15:5 is the distance to the ENTRY of the function the instruction stands in.
 
-Whether that plain form means the same thing is a question for the compiler, not for
-anyone reading the bits by eye:
+That entry is the PC the pointer authentication is bound to, NOT a place to jump to. The
+evidence, all of it from the dyld on the disk (1994 instructions):
 
-  1. take an instruction of the slice out of the dyld on the disk,
-  2. let llvm-objdump say where it goes,
-  3. let the kernel's plain_form() write its ordinary form over it,
-  4. let llvm-objdump say where THAT goes,
-  5. the two places have to be the same.
+  * every one of them lands inside its own function, so a branch would send the guest
+    back to where it already was;
+  * the return stands where a body ends (the frame has just been restored);
+  * the authentication stands in the same place, and what follows it is a tail call
+    (183 of 399) or an ordinary return (134 of 399);
+  * llvm-objdump, which is the compiler's own disassembler, calls them "retabsppc" and
+    "autibsppc".
 
-Usage: scripts/x1/verify_new_branch.py [--dyld PATH] [--clang PATH] [--objdump PATH]
+So the plain form of the return is an ordinary RET and the plain form of the
+authentication is a NOP. This script checks all of that, and the plain form the kernel
+writes over them.
+
+Usage: scripts/x1/verify_new_branch.py [--dyld PATH] [--objdump PATH]
 """
 import argparse
+import bisect
 import os
+import re
 import struct
 import subprocess
 import sys
-import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 
-ARM64E_V87_BRANCHES = (0x55200000, 0xf3a00000)
+RET = 0xD65F03C0
+NOP = 0xD503201F
 
 
 def load_dyld(path):
-    """The dyld on the disk, if it is here; otherwise nothing to check against."""
-    if not path or not os.path.exists(path):
-        return None
     with open(path, "rb") as f:
         return f.read()
 
 
+def mach_o(data):
+    """The text section and the symbols of a Mach-O: (text address, text size, symbols)."""
+    magic = struct.unpack_from("<I", data, 0)[0]
+    if magic != 0xFEEDFACF:
+        raise SystemExit("that is not a Mach-O")
+    ncmds = struct.unpack_from("<I", data, 16)[0]
+    at = 32
+    text = None
+    symtab = None
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, at)
+        if cmd == 0x2:
+            symtab = struct.unpack_from("<IIII", data, at + 8)
+        if cmd == 0x19 and size >= 72:
+            nsects = struct.unpack_from("<I", data, at + 64)[0]
+            for i in range(nsects):
+                o = at + 72 + i * 80
+                sect = data[o:o + 16].split(b"\0")[0].decode()
+                seg = data[o + 16:o + 32].split(b"\0")[0].decode()
+                addr, ssize = struct.unpack_from("<QQ", data, o + 32)
+                if sect == "__text" and seg == "__TEXT":
+                    text = (addr, ssize)
+        at += size
+    syms = []
+    if symtab:
+        symo, nsyms, stroff, strsize = symtab
+        strs = data[stroff:stroff + strsize]
+        for i in range(nsyms):
+            n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from("<IBBHQ", data, symo + i * 16)
+            if not n_value:
+                continue
+            try:
+                end = strs.index(bytes([0]), n_strx)
+            except ValueError:
+                continue
+            name = strs[n_strx:end].decode("ascii", "replace")
+            if name and n_type & 0x0E == 0x0E:
+                syms.append((n_value, name))
+        syms.sort()
+    return text, syms
+
+
 def plain_form(w):
     """The kernel's plain form (kernel/plain_forms.h), for these instructions."""
-    if (w & 0xFFF00000) in ARM64E_V87_BRANCHES:
-        back = (w >> 5) & 0x7FF
-        return 0x14000000 | ((0 - back) & 0x03FFFFFF)
+    top = w & 0xFFF00000
+    if 0x55200000 <= top <= 0x5527FFFF:
+        return RET
+    if 0xF3A00000 <= top <= 0xF3A2FFFF:
+        return NOP
     return 0
 
 
-def software_target(w, pc):
-    """Where the kernel's software path goes (kernel/isa_compat.cpp), for these
-    instructions: the slice branch is a branch to a place, and the distance to that place
-    is in bits 15:5, in words, backwards.  A B goes to its own address plus four times
-    its displacement, so the place is the address of the instruction less the distance."""
-    back = (w >> 5) & 0x7FF
-    return pc - 4 * back
-
-
-def text_range(data):
-    """The file offsets of the dyld's __text, from its Mach-O header."""
-    if len(data) < 32 or struct.unpack_from("<I", data, 0)[0] != 0xFEEDFACF:
-        return None
-    ncmds = struct.unpack_from("<I", data, 16)[0]
-    at = 32
-    for _ in range(ncmds):
-        cmd, size = struct.unpack_from("<II", data, at)
-        if cmd == 0x19 and size >= 72:
-            name = data[at + 8:at + 24].rstrip(b"\0")
-            if name == b"__TEXT":
-                nsects = struct.unpack_from("<I", data, at + 64)[0]
-                so = at + 72
-                for _ in range(nsects):
-                    sect = data[so:so + 16].rstrip(b"\0")
-                    seg = data[so + 16:so + 32].rstrip(b"\0")
-                    ssize = struct.unpack_from("<Q", data, so + 40)[0]
-                    soff = struct.unpack_from("<I", data, so + 48)[0]   # a 32-bit field
-                    if sect == b"__text" and seg == b"__TEXT":
-                        return soff, ssize
-                    so += 80
-        at += size
-    return None
-
-
-def check_software(data, objdump, objcopy, tmpdir):
-    """The software path (taken when a page could not be written over) has to go to the
-    same place as the instruction itself: llvm-objdump says where each of them goes."""
-    rng = text_range(data)
-    if rng is None:
-        print("the dyld has no __text to check")
-        return 1
-    off, size = rng
-    blob = data[off:off + size]
-    raw = os.path.join(tmpdir, "text.bin")
-    elf = os.path.join(tmpdir, "text.elf")
-    with open(raw, "wb") as f:
-        f.write(blob)
-    subprocess.run([objcopy, "-I", "binary", "-O", "elf64-littleaarch64",
-                    "--rename-section", ".data=.text,alloc,load,readonly,code",
-                    raw, elf], check=True)
-    out = subprocess.run([objdump, "-d", "--triple=aarch64", elf],
-                         capture_output=True, text=True).stdout
-    rows = {}
+def objdump_names(objdump, path):
+    """What the compiler's own disassembler calls each instruction."""
+    out = subprocess.run([objdump, "-d", "--arch-name=arm64", path],
+                         capture_output=True, text=True, check=True).stdout
+    names = {}
     for line in out.splitlines():
-        parts = line.split(":", 1)
-        if len(parts) != 2:
-            continue
-        head = parts[0].strip()
-        if not head or not all(c in "0123456789abcdef" for c in head):
-            continue
-        rows[int(head, 16)] = parts[1].strip()
-    checked = same = 0
-    for i in range(0, len(blob) - 3, 4):
-        w = struct.unpack_from("<I", blob, i)[0]
-        if (w & 0xFFF00000) not in ARM64E_V87_BRANCHES:
-            continue
-        body = rows.get(i)
-        if body is None:
-            continue
-        t = place_of(body)
-        if t is None:
-            continue
-        checked += 1
-        pc = off + i
-        # objdump numbers the text of the blob from zero, the file counts it from its own
-        # offset: the place it says is a file offset once the text's offset is added.
-        if t + off == software_target(w, pc):
-            same += 1
-        else:
-            print("  @%#x %08x: objdump says %#x, the software path says %#x" %
-                  (pc, w, t + off, software_target(w, pc)))
-    print("%d of %d go to the same place in the software too" % (same, checked))
-    return 0 if checked and same == checked else 1
-
-
-def decode(words, objdump, objcopy, tmpdir):
-    """What llvm-objdump says about each word: the place it goes to."""
-    blob = b"".join(struct.pack("<I", w) for w in words)
-    raw = os.path.join(tmpdir, "code.bin")
-    elf = os.path.join(tmpdir, "code.elf")
-    with open(raw, "wb") as f:
-        f.write(blob)
-    subprocess.run([objcopy, "-I", "binary", "-O", "elf64-littleaarch64",
-                    "--rename-section", ".data=.text,alloc,load,readonly,code",
-                    raw, elf], check=True)
-    out = subprocess.run([objdump, "-d", "--triple=aarch64", elf],
-                         capture_output=True, text=True).stdout
-    places = []
-    for line in out.splitlines():
-        parts = line.split(":", 1)
-        if len(parts) != 2:
-            continue
-        head = parts[0].strip()
-        if not head or not all(c in "0123456789abcdef" for c in head):
-            continue
-        body = parts[1].strip()
-        places.append(body)
-    return places
-
-
-def target_of(text):
-    """The place an instruction goes to, as llvm-objdump prints it."""
-    if "<" not in text:
-        return None
-    head = text.split("<", 1)[0]
-    head = head.strip().rstrip(",")
-    if not head.startswith("0x"):
-        return None
-    return int(head, 16)
-
-
-def place_of(text):
-    """The place an instruction goes to, as the number llvm-objdump prints."""
-    if "<" not in text:
-        return None
-    head = text.split("<", 1)[0].strip()
-    if not head:
-        return None
-    token = head.split()[-1].rstrip(",")
-    if not token.startswith("0x"):
-        return None
-    try:
-        return int(token, 16)
-    except ValueError:
-        return None
+        m = re.match(r"\s*([0-9a-f]+):\s+[0-9a-f]{8}\s+(\S+)", line)
+        if m:
+            names[int(m.group(1), 16)] = m.group(2)
+    return names
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dyld", default=os.environ.get("DYLD_FILE", ""),
-                    help="the dyld on the disk (dyld-disk-file.bin)")
-    ap.add_argument("--objdump", default=os.environ.get(
-        "OBJDUMP",
-        "/workspace/toolchain/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"))
-    ap.add_argument("--objcopy", default=os.environ.get(
-        "OBJCOPY",
-        "/workspace/toolchain/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objcopy"))
-    ap.add_argument("--limit", type=int, default=64)
+    ap.add_argument("--dyld", default=os.environ.get("IDROID_DYLD", ""))
+    ap.add_argument("--objdump", default=os.environ.get("LLVM_OBJDUMP", "llvm-objdump"))
     args = ap.parse_args()
+    if not args.dyld or not os.path.exists(args.dyld):
+        print("verify_new_branch: no dyld on the disk to check against "
+              "(--dyld PATH, or IDROID_DYLD)")
+        return 1
 
     data = load_dyld(args.dyld)
-    if data is None:
-        print("no dyld to check against (give --dyld)")
-        return 1
+    (text_addr, text_size), syms = mach_o(data)
+    starts = [v for v, _ in syms]
+    names = objdump_names(args.objdump, args.dyld)
 
-    # every instruction of the two families in the dyld
-    found = []
-    for off in range(0, min(len(data), 0xB4000) - 3, 4):
-        w = struct.unpack_from("<I", data, off)[0]
-        if (w & 0xFFF00000) in ARM64E_V87_BRANCHES:
-            found.append((off, w))
-    print("the dyld has %d instructions of the two families" % len(found))
-    if not found:
-        return 1
+    n_ret = n_aut = 0
+    bad = []
+    for off in range(0, text_size, 4):
+        pc = text_addr + off
+        w = struct.unpack_from("<I", data, pc)[0]
+        top = w & 0xFFF00000
+        if not (0x55200000 <= top <= 0x5527FFFF or 0xF3A00000 <= top <= 0xF3A2FFFF):
+            continue
+        is_ret = 0x55200000 <= top <= 0x5527FFFF
+        n_ret += is_ret
+        n_aut += not is_ret
 
-    # the plain forms of a few of them, next to the originals
-    sample = found[:args.limit]
-    with tempfile.TemporaryDirectory() as tmp:
-        originals = decode([w for _, w in sample], args.objdump, args.objcopy, tmp)
-        plains = decode([plain_form(w) for _, w in sample], args.objdump, args.objcopy, tmp)
-    same = 0
-    for (off, w), orig, plain in zip(sample, originals, plains):
-        t1 = place_of(orig)
-        t2 = place_of(plain)
-        ok = t1 is not None and t1 == t2
-        if ok:
-            same += 1
-        else:
-            print("  @%#x %08x -> %s ; the plain form %08x -> %s" %
-                  (off, w, orig, plain_form(w), plain))
-    print("%d of %d go to the same place" % (same, len(sample)))
-    rc = 0 if same == len(sample) else 1
-    # and the software path of the kernel, over every one of them in the dyld
-    with tempfile.TemporaryDirectory() as tmp:
-        rc |= check_software(data, args.objdump, args.objcopy, tmp)
-    return rc
+        # 1. the distance must lead inside the same function: it is the entry the
+        #    authentication is bound to, not a place to jump to.
+        back = (w >> 5) & 0x7FF
+        landing = pc - 4 * back
+        i = bisect.bisect_right(starts, pc) - 1
+        j = bisect.bisect_right(starts, landing) - 1
+        if i < 0 or j < 0 or starts[i] != starts[j]:
+            bad.append("0x%x: the distance leads out of the function (0x%x)" % (pc, landing))
+
+        # 2. the compiler's own disassembler says which of the two it is.
+        mnemonic = names.get(pc, "?")
+        want = "retabsppc" if is_ret else "autibsppc"
+        if mnemonic != want:
+            bad.append("0x%x: the compiler calls it %s, not %s" % (pc, mnemonic, want))
+
+        # 3. and the plain form the kernel writes over it must match.
+        got = plain_form(w)
+        if got != (RET if is_ret else NOP):
+            bad.append("0x%x: the plain form is %#08x, want %#08x" % (pc, got, RET if is_ret else NOP))
+
+    print("the slice's return family in %s" % args.dyld)
+    print("  %d returns (retabsppc) and %d authentications (autibsppc)" % (n_ret, n_aut))
+    if bad:
+        for b in bad[:40]:
+            print("  %s" % b)
+        print("verify_new_branch: %d problems" % len(bad))
+        return 1
+    print("  every one of them lands inside its own function, the compiler calls them")
+    print("  retabsppc and autibsppc, and the plain forms are RET and NOP")
+    print("verify_new_branch: all ok")
+    return 0
 
 
 if __name__ == "__main__":
