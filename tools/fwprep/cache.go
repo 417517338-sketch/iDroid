@@ -398,6 +398,9 @@ const (
 	insnRet        = 0xD65F03C0
 	insnRetaa      = 0xD65F0BFF
 	insnRetab      = 0xD65F0FFF
+	insnRetaaReg   = 0xD65F0BE0 // RETAASPPCR: the return with a register as the second modifier
+	insnRetabReg   = 0xD65F0FE0 // RETABSPPCR
+	retMask        = 0xFFFFFFE0 // the last five bits hold the register
 	pacAutMMask    = 0xFFFFE000
 	pacAutMLow     = 0xDAC18000 // PACMGA, AUTMGA, PACM, AUTM (FEAT_PAuth3)
 	pacAutMHigh    = 0xDAC20000
@@ -556,7 +559,12 @@ func plainPauth(w uint32) uint32 {
 			}
 			return 0x0B000000 | (w & 0x001F0000) | shift | (w & 0x3E0) | (w & 31)
 		}
-	case w == insnRetaa || w == insnRetab:
+	case w&retMask == insnRetaaReg || w&retMask == insnRetabReg:
+		// RETAA and RETAB, and the slice's RETAASPPCR and RETABSPPCR: they authenticate
+		// the address that is held in the link register and branch to it (the register
+		// in bits 4:0 is the second modifier of the authentication, not the address), so
+		// they are an ordinary return. The two forms without a register are the two words
+		// whose last five bits are all ones.
 		return insnRet
 	case w&authBranchMask == authBranchReg,
 		w&authBranchMask == authBranchZero && w&0x1F == 0x1F:

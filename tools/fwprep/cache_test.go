@@ -23,6 +23,12 @@ var pauthCases = []struct {
 }{
 	{"retab", 0xD65F0FFF, 0xD65F03C0},
 	{"retaa", 0xD65F0BFF, 0xD65F03C0},
+	// The same return with a register as the second modifier of the authentication (the
+	// compiler's own names: RETABSPPCR and RETAASPPCR): the address is in the link
+	// register and the register is only a modifier, so they are an ordinary return.
+	{"retabsppcr x16", 0xD65F0FF0, 0xD65F03C0},
+	{"retaasppcr x0", 0xD65F0BE0, 0xD65F03C0},
+	{"retaasppcr x29", 0xD65F0BFD, 0xD65F03C0},
 	{"braa x9, x13 -> br x9", 0xD71F092D, 0xD61F0120},
 	{"blrab x1, x2 -> blr x1", 0xD73F0C22, 0xD63F0020},
 	{"braaz x3 -> br x3", 0xD61F087F, 0xD61F0060},

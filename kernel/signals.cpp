@@ -1661,12 +1661,58 @@ static void dump_cache_header() {
        (unsigned long long)(base + imagesOffset), (unsigned)sizeof images);
 }
 
+// The path of the image of the shared cache the address is in, or nothing: the cache's
+// image list says where every image's code is, and where its path is. A fault in a
+// library of the cache is otherwise only a number, and the number is all the log has.
+static bool cache_image_of(uint64_t pc, char* out, size_t cap) {
+  const uint64_t base = loader::g_cache.base;
+  if (!base) return false;
+  uint32_t images[2];  // imagesOffset, imagesCount
+  if (!read_guest(base + 0x1c0, images, sizeof images) || images[1] > 20000) return false;
+  for (uint32_t i = 0; i < images[1]; ++i) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    if (!read_guest(base + images[0] + i * sizeof info, &info, sizeof info)) return false;
+    if (pc < info.address) continue;
+    uint32_t mh[8];  // mach_header_64: magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds
+    if (!read_guest(info.address, mh, sizeof mh) || mh[0] != 0xfeedfacf) continue;
+    static uint8_t cmds[1u << 16];
+    const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
+    if (!read_guest(info.address + sizeof mh, cmds, size)) continue;
+    uint64_t lo = ~0ull, hi = 0;
+    for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
+      uint32_t cmd, len;
+      memcpy(&cmd, cmds + at, 4);
+      memcpy(&len, cmds + at + 4, 4);
+      if (len < 8 || len > size - at) break;
+      if (cmd == 0x19 && len >= 72) {  // LC_SEGMENT_64
+        uint64_t vmaddr, vmsize;
+        memcpy(&vmaddr, cmds + at + 24, 8);
+        memcpy(&vmsize, cmds + at + 40, 8);
+        if (vmaddr < lo) lo = vmaddr;
+        if (vmaddr + vmsize > hi) hi = vmaddr + vmsize;
+      }
+      at += len;
+    }
+    if (!hi || pc < lo || pc >= hi) continue;
+    read_guest_string(base + info.path_offset, out, cap);
+    return true;
+  }
+  return false;
+}
+
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
        (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr));
+  // Which library of the shared cache the fault is in, when it is in one: the image list
+  // says where every image's code is, and where its path is.
+  {
+    char path[256];
+    if (cache_image_of(m.pc, path, sizeof path))
+      logf("ikernel:   the fault is in the cache image %s", path);
+  }
   for (int i = 0; i < 30; i += 4)
     logf("  x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx", i,
          (unsigned long long)m.regs[i], i + 1, (unsigned long long)m.regs[i + 1], i + 2,
@@ -1793,14 +1839,24 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
 
 // The shared cache's dyld is checked for the tail calls that an old preparation broke.
 // The slice's authentication (the compiler's own name "autibsppc") was written as a RET
-// by the fwprep of before the 17th of December 2026, so every tail call of the guest's
+// by the fwprep of before the 18th of December 2026, so every tail call of the guest's
 // code became a return: the dyld's allocator lost the metadata of its blocks that way
 // (the constructor of a new piece of metadata was never called), and every allocation
-// handed out the same memory again. The preparation of today writes it as a NOP, and a
-// return that is followed by a branch is then rare: the dyld on the disk has 7 of them
-// in its 158,000 instructions, and the cache of an old preparation has 418. The count is
-// written down at every boot, so a firmware prepared by an old fwprep is seen at once,
-// and not after a fault in the middle of the allocator.
+// handed out the same memory again.
+//
+// The preparation of today writes that authentication as a NOP, and the NOP stands right
+// before the tail call that belongs to it. So the nops that are followed by a branch tell
+// the two preparations apart: the dyld of a cache prepared today has 221 of them, and the
+// dyld of a cache prepared by the old fwprep has 39 (the nops of the code itself). The
+// dyld on the disk, which is prepared by nobody, has none.
+//
+// The returns that are followed by a branch are counted as well, but they do not tell the
+// two apart: the slice's own return (the compiler's name "retabsppc") is written as a
+// return too, so the dyld of a cache prepared today has 236 of them (229 of them the
+// slice's tail calls), where the old preparation has 418 and the dyld on the disk has 7.
+//
+// The counts are written down at every boot, so a firmware prepared by an old fwprep is
+// seen at once, and not after a fault in the middle of the allocator.
 bool check_cache_tail_calls() {
   const uint64_t mh_addr = loader::g_cache.dyld_mh;
   if (!mh_addr) return false;
@@ -1833,8 +1889,9 @@ bool check_cache_tail_calls() {
     at += len;
   }
   if (!text_addr || !text_size) return false;
-  // The scan: a RET (0xd65f03c0) whose next word is a branch (B, B.cond or BL).
-  unsigned broken = 0;
+  // The scan: a NOP (0xd503201f) or a RET (0xd65f03c0) whose next word is a branch
+  // (B, B.cond or BL).
+  unsigned nop_branch = 0, ret_branch = 0;
   uint64_t first[4] = {0};
   uint8_t buf[64 * 1024];
   uint64_t at = text_addr, left = text_size;
@@ -1847,9 +1904,12 @@ bool check_cache_tail_calls() {
     for (size_t i = 0; i + 4 <= want; i += 4) {
       uint32_t w;
       memcpy(&w, buf + i, 4);
-      if (have_prev && prev == 0xd65f03c0u && (w & 0x7c000000u) == 0x14000000u) {
-        if (broken < 4) first[broken] = at + i - 4;
-        broken++;
+      if (have_prev && (w & 0x7c000000u) == 0x14000000u) {
+        if (prev == 0xd503201fu) ++nop_branch;
+        else if (prev == 0xd65f03c0u) {
+          if (ret_branch < 4) first[ret_branch] = at + i - 4;
+          ++ret_branch;
+        }
       }
       prev = w;
       have_prev = true;
@@ -1857,12 +1917,17 @@ bool check_cache_tail_calls() {
     at += want;
     left -= want;
   }
-  const bool old = broken > 32;
-  logf("ikernel: the cache's dyld: %u returns are followed by a branch (the dyld on the disk has 7)%s",
-       broken, old ? ": THE CACHE WAS PREPARED BY AN OLD fwprep, its tail calls are broken" : "");
+  // A cache prepared today has 221 nops before a branch; one prepared by the old
+  // fwprep has 39. The number between them is far from both.
+  const bool old = nop_branch < 100;
+  logf("ikernel: the cache's dyld: %u nops are followed by a branch (a preparation of today has "
+       "221 of them, one of the old fwprep has 39), %u returns are followed by a branch (the dyld "
+       "on the disk has 7)%s",
+       nop_branch, ret_branch,
+       old ? ": THE CACHE WAS PREPARED BY AN OLD fwprep, its tail calls are broken" : "");
   if (old) {
-    for (unsigned i = 0; i < broken && i < 4; i++)
-      logf("ikernel:   one of them at %#llx", (unsigned long long)first[i]);
+    for (unsigned i = 0; i < ret_branch && i < 4; i++)
+      logf("ikernel:   one of the returns at %#llx", (unsigned long long)first[i]);
   }
   return old;
 }

@@ -216,7 +216,11 @@ bool address_pac(mcontext_t& m, uint32_t insn) {
   const uint32_t branch = insn & 0xffdff800u;
   const bool reg_branch = branch == 0xd71f0800u ||
       (branch == 0xd61f0800u && (insn & 31) == 31);
-  const bool ret = insn == 0xd65f0bffu || insn == 0xd65f0fffu;
+  // RETAA, RETAB, and the slice's RETAASPPCR and RETABSPPCR: they authenticate the
+  // address that is held in the link register and branch to it (the register in bits
+  // 4:0 is the second modifier of the authentication, not the address), so the return
+  // goes to X30 in every one of them.
+  const bool ret = (insn & 0xffffffe0u) == 0xd65f0be0u || (insn & 0xffffffe0u) == 0xd65f0fe0u;
   if (reg_branch || ret) {
     const unsigned reg = ret ? 30 : (insn >> 5) & 31;
     if (reg == 31) return false;

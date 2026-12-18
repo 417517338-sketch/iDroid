@@ -51,6 +51,14 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
     if (top >= 0x55200000u && top <= 0x5527ffffu) return 0xd65f03c0u;  // RETABSPPC: the return
     if (top >= 0xf3a00000u && top <= 0xf3a2ffffu) return 0xd503201fu;  // AUTIBSPPC: the authentication
 
+    // The same return in its register form (the compiler's own names: RETAASPPCR and
+    // RETABSPPCR): they authenticate the address that is held in the link register, with
+    // the register in bits 4:0 as the second modifier of the authentication, and branch
+    // to it (Arm's DDI 0602, 2024-12). The register is not the address: the address is in
+    // the link register, and the keys are off, so it is an ordinary return.
+    const uint32_t ret = w & 0xffffffe0u;
+    if (ret == 0xd65f0be0u || ret == 0xd65f0fe0u) return 0xd65f03c0u;
+
     const uint32_t pac = w & 0xffffe000u;
     if (pac >= 0xdac18000u && pac <= 0xdac1f000u) return 0xd503201fu;
     // The add with a shift, in the encoding of the slice: the opcode is the shift plus eight.
@@ -94,7 +102,11 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
   if ((w & 0xff000000u) == 0xd9000000u) return 0xd503201fu;
   if ((w & 0xffe00000u) == 0x9ac00000u && ((w >> 10) & 0x3fu) == 4) return 0xd503201fu;
   if (lacks.address_pac) {
-    if (w == 0xd65f0bffu || w == 0xd65f0fffu) return 0xd65f03c0u;  // RETAA, RETAB: RET
+    // RETAA and RETAB, and the slice's RETAASPPCR and RETABSPPCR: they authenticate the
+    // address in the link register and branch to it, so they are an ordinary return. The
+    // two forms without a register are the two words whose last five bits are all ones.
+    const uint32_t ret = w & 0xffffffe0u;
+    if (ret == 0xd65f0be0u || ret == 0xd65f0fe0u) return 0xd65f03c0u;
     const uint32_t branch = w & 0xffdff800u;
     if (branch == 0xd71f0800u || (branch == 0xd61f0800u && (w & 31) == 31))
       return 0xd61f0000u | (w & (1u << 21)) | (w & (31u << 5));  // B{L}RA{A,B}{Z}: B{L}R

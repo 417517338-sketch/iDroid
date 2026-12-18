@@ -27,6 +27,12 @@ struct Case {
 constexpr Case kPauth[] = {
     {"retab", 0xd65f0fffu, 0xd65f03c0u},
     {"retaa", 0xd65f0bffu, 0xd65f03c0u},
+    // The same return with a register as the second modifier of the authentication
+    // (the compiler's own names: RETABSPPCR and RETAASPPCR): the address is in the link
+    // register, and the register is only a modifier, so they are an ordinary return.
+    {"retabsppcr x16", 0xd65f0ff0u, 0xd65f03c0u},
+    {"retaasppcr x0", 0xd65f0be0u, 0xd65f03c0u},
+    {"retaasppcr x29", 0xd65f0bfdu, 0xd65f03c0u},
     {"braa x9, x13 -> br x9", 0xd71f092du, 0xd61f0120u},
     {"blrab x1, x2 -> blr x1", 0xd73f0c22u, 0xd63f0020u},
     {"braaz x3 -> br x3", 0xd61f087fu, 0xd61f0060u},
@@ -88,6 +94,13 @@ constexpr Case kArm64eV87[] = {
     {"the select with an immediate: no plain form", 0x11cc2908u, 0u},
     {"the select with an immediate, wide: no plain form", 0x91cc2889u, 0u},
     {"autmga x30, x31", 0xdac1a7feu, 0xd503201fu},
+    // The slice's return in its register form (the compiler's own names: RETAASPPCR and
+    // RETABSPPCR): they authenticate the address that is held in the link register, with
+    // the register in bits 4:0 as the second modifier, and branch to it (Arm's DDI 0602,
+    // 2024-12). The register is not the address, so it is an ordinary return.
+    {"the slice's return, register form (retabsppcr x16)", 0xd65f0ff0u, 0xd65f03c0u},
+    {"the slice's return, register form (retaasppcr x0)", 0xd65f0be0u, 0xd65f03c0u},
+    {"the slice's return, register form (retaasppcr x29)", 0xd65f0bfdu, 0xd65f03c0u},
     {"pacmga x2, x3, x4", 0xdac18400u, 0xd503201fu},
     {"ret: left", 0xd65f03c0u, 0u},
 };
