@@ -3735,3 +3735,97 @@ Swift 5.10 运行时源码已下到 `/workspace/work/swift`（jsdelivr 的 GitHu
 所以取键的那次 load 落到表外约 100 GB 的未映射地址。
 要找的键在 x9；此前已验证 x24 == key>>9，与索引公式 (key ^ (key>>9)) & mask 一致。
 
+
+## 30. b82：崩溃点钉死在一个查表函数上，病根是「容量写进去读回来是 0」
+
+### 30.1 b81 的判据第一次说对了名字
+
+| | b80 | **b81** |
+|---|---|---|
+| SIGILL | 0 | **0** |
+| SIGTRAP | 2 | **2**（lsd 的 brk #1，不是崩溃） |
+| SIGSEGV | 66 | **60** |
+
+    the fault is in the cache image /usr/lib/swift/libswiftCore.dylib
+    the image is at 0x181c59000, the fault is 612920 bytes into it
+    the segment is __TEXT at 0x181c59000 (5812696 bytes in memory, 5812696 in the file)
+    the structure at 0x1edfc5bc0 is in the cache image /usr/lib/swift/libswiftCore.dylib, in the segment __DATA_DIRTY
+
+612920 = **0x95a38**，与 b81 之前离线算出的 0x95a38 **一模一样**；
+b78/b79/b80 三轮叫错的三个库（libobjc / libswift_Concurrency / QuartzCore）到此作废。
+
+### 30.2 ★ 崩溃点就是一张哈希表的查表函数
+
+把 `insns @0x181ceea38` 那一行（**只有同一行的 8 字可信**）与 b81 导出的
+`crash-libswiftCore.dylib-TEXT.bin-near.bin` 反汇编，得到整个函数：
+
+    0x181cee904  ldr  w9, [x0, #0x10]      ← 容量（32 位）
+    0x181cee908  cbz  w9, ...              ← 容量为 0 ⇒ 另一条路
+    0x181cee90c  ldr  x11, [x0]            ← 表基址
+    0x181cee910  ldr  x12, [x1]            ← 要找的键
+    0x181cee914  lsr  x10, x12, #9
+    0x181cee918  eor  w10, w10, x12
+    0x181cee91c  sub  w13, w9, #0x1        ← 容量 - 1
+    0x181cee920  and  w14, w13, w10        ← 索引
+    0x181cee924  mov  w10, #0x18           ← 24
+    0x181cee92c  add  x10, x11, x10        ← 槽地址
+    0x181cee930  ldr  x16, [x10]
+    ...
+    0x181ceea04  bl   0x181cf83f0          ← 扩容（grow）
+    0x181ceea08  ldr  x8, [x19]            ← 新的表基址
+    0x181ceea10  ldr  w10, [x19, #0x10]    ← ★ 读回容量
+    0x181ceea24  sub  w11, w10, #0x1       ← 掩码 = 容量 - 1
+    0x181ceea38  ldr  x14, [x10]           ← ★★ 崩在这里
+
+这张表的形状（全部从字节里读出来）：结构体 +0x00 表基址、+0x08 用掉的槽数、
++0x0c 空槽数、**+0x10 容量（32 位）**；槽 **24 字节** = 键 8 + 值 16；
+索引 = (键 ^ (键>>9)) & (容量-1)；空槽标记 -2；容量总是 2 的幂，最小 64。
+
+### 30.3 ★★ 病根：grow 写了容量，读回来却是 0
+
+内核本来就打「崩溃前最后一次调用」那个函数的代码，日志里就有 grow（0x181cf83f0）：
+
+    0x181cf842c  umax w8, w8, #0x40       ← 容量至少 64
+    0x181cf8430  str  w8, [x0, #0x10]     ← ★★ 容量写在这里
+    0x181cf8440  bl   malloc
+    0x181cf8444  str  x0, [x19]           ← 新表基址
+
+**算术证明**（键 0x26a661778，键>>9 = 0x135330b 与日志里的 x24 一字不差）：
+
+    (键 ^ (键>>9)) & 0xffffffff = 0x6b532473
+    基址 0xa80c20dd0 + 0x6b532473 × 24 = 0x14908d7898  ← 故障地址，逐位相等
+    基址 0xa80c20dd0 + 0x6b532eb3 × 24 = 0x14908e6e98  ← 第二次崩溃，也逐位相等
+
+⇒ 掩码是全 1 ⇒ **容量被读成了 0**。
+
+结构体 12 次采样的取值：**+0x00 表基址每次都不同**（grow 确实跑过），
+**+0x10 容量每一次都是 0**。
+
+**已排除**：访客对缓存脏数据的写**是**落地的（dyld 的 `__all_image_info` 前后两份差
+71 个字节）；访客自己也算不错（容量是 `umax(...,64)`，不可能是 0）；判据也没错。
+
+⇒ **写进去的容量，在写与读之间被抹掉了**（或者是 grow 之后的代码又把它写成 0）。
+分清这两条路，要 grow 的完整函数体。
+
+### 30.4 b82 改的三处
+
+1. **崩溃的那个库，整个 __TEXT 都导出来**（≤ 8 MB 的段不再切窗口）：
+   libswiftCore 的 __TEXT 是 5,812,696 字节 ⇒ 整段出来。
+   比 32 KB 的窗口多出 7 KB，而 **grow 的函数体正好在窗口外 6,580 字节处**。
+2. **「崩溃前最后一次调用」那个函数的代码从 128 字节加到 512 字节** ⇒ grow 的函数体在日志里。
+3. **结构体与表各导 4 KB**（原来 256 B / 1 KB）。
+
+★ 只改内核，**不用重装固件**；签名固定，`adb install -r` 直接覆盖。
+
+### 30.5 b82 的交付
+
+| 东西 | 值 |
+|---|---|
+| 版本名 / 版本号 | 0.9-52-gDUO / 231 |
+| APK | `IDuo-v0.8-b82.apk`，md5 `d2ac40918582aef07179d369a049ff8c`，26,711,699 字节 |
+| 补丁 | `idroid-duo-v0.9-min-b82.patch`（基线 upstream v0.9 = aece28c） |
+| 仓库提交 | `fd62f06`（b82 内核改动） |
+| 固定下载地址 | https://www.chsrus.com/iDroid-Duo/IDuo-latest.apk |
+| 资料空间 | /iDroid-Duo/ |
+
+★ 只改内核，**不用重装固件**；签名固定，`adb install -r` 直接覆盖安装。
