@@ -397,7 +397,12 @@ static bool slice_family(uint32_t insn) {
   if ((top >= 0x55200000u && top <= 0x5527ffffu) ||
       (top >= 0xf3a00000u && top <= 0xf3a2ffffu)) return true;
   const uint32_t pac = insn & 0xffffe000u;
-  return pac >= 0xdac18000u && pac <= 0xdac1f000u;
+  // The pointer authentication family: the M and Z variants of FEAT_PAuth3, and the
+  // ordinary PACIA, PACDA, AUTIA, AUTDA and their brothers. The host has none of them,
+  // and an instruction of the family that nothing here knows is stepped over rather than
+  // left to kill the guest.
+  return (pac >= 0xdac18000u && pac <= 0xdac1f000u) ||
+         (pac >= 0xdac10000u && pac <= 0xdac17fffu);
 }
 
 bool emulate_one(ucontext_t* uc) {
@@ -425,10 +430,39 @@ bool emulate_one(ucontext_t* uc) {
   // and would otherwise emulate nothing at all. Their plain form is written over the page
   // they are in, so that the trap comes once for the page and not once for the instruction:
   // the new return is in the end of every function, the authentication family in its start.
-  if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
+  // The plain form of the instruction, if there is one. The page it is in is
+  // rewritten when that is possible, so that the trap comes once for the page and not
+  // once for the instruction. When it is not possible (an image of the guest's own, whose
+  // sections the kernel does not know), the instruction is done in software here.
+  {
+    const uint32_t plain = plain_forms::plain_form(insn, lacks());
+    if (plain) {
+      if (rewrite_page(m.pc)) return true;
+      // A plain form that does nothing means the instruction does nothing either (the
+      // pointer authentication family, the tagging family, the insert-random-tag): it can
+      // be stepped over, and it is the same thing the rewriting does.
+      if (plain == 0xd503201fu) {
+        m.pc += 4;
+        return true;
+      }
+      // The return in its register form (the compiler's own names: RETAASPPCR and
+      // RETABSPPCR) is a return to the link register, as the one with the PC relative
+      // distance is: the register in the instruction is only the second modifier of the
+      // authentication, not the place to jump to.
+      if (plain == 0xd65f03c0u &&
+          ((insn & 0xffffffe0u) == 0xd65f0be0u || (insn & 0xffffffe0u) == 0xd65f0fe0u)) {
+        m.pc = m.regs[30];
+        return true;
+      }
+    }
+  }
   {
     const uint32_t pac = insn & 0xffffe000u;
-    if (pac >= 0xdac18000u && pac <= 0xdac1f000u) {  // PACMGA, AUTMGA, PACM, AUTM: no-ops
+    // The pointer authentication of the slice in its two forms: the M and Z variants of
+    // FEAT_PAuth3 (PAuth3), and the ordinary PACIA, PACDA, AUTIA, AUTDA and their
+    // brothers. All of them are no-ops here: the keys of the guest are off.
+    if ((pac >= 0xdac18000u && pac <= 0xdac1f000u) ||
+        (pac >= 0xdac10000u && pac <= 0xdac17fffu)) {
       m.pc += 4;
       return true;
     }
