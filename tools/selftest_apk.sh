@@ -59,6 +59,7 @@ check("libikernel.so 看门狗会说访客安静了", b"the guest has been quiet
 check("libikernel.so 认得上一轮留在文件里的 brk", b"a break left in the guest's file" in ik)
 check("libikernel.so 给访客的快路径打点", b"the guest's fast call" in ik)
 check("libikernel.so 采样访客在哪里", b"the sampler took" in ik)
+check("libikernel.so 记下分配器的状态", b"the dyld's pool" in ik)
 
 check("app 按前缀收集镜像段", b"dyld-" in dex)
 check("app 收集缓存头", b"cache-header.bin" in dex)

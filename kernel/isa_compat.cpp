@@ -514,45 +514,20 @@ bool emulate_one(ucontext_t* uc) {
     }
     if ((insn & 0xffe00000u) == 0x9ac00000u || (insn & 0xffe00000u) == 0x1ac00000u) {
       // The compare and select, in the encoding of the slice: the opcode says which of the
-      // four kinds it is, and the register takes the greater or the smaller of the two, with
-      // the flags of the compare. The same library in the firmware of another phone (one
-      // without the slice) has a compare and a conditional select in place of it.
+      // four kinds it is, and the register takes the greater or the smaller of the two.
+      // These are the minimum and the maximum of FEAT_CSSC, and they produce the value and
+      // nothing else: they do not write the flags (Armv8.7-A: "the CSSC instructions do not
+      // mutate flags"), so the flags of the compare that came before stay as they are. The
+      // compiler emits them exactly where those flags have to survive, and the kernel that
+      // does them in software must not disturb them either.
       const uint32_t op = (insn >> 10) & 0x3fu;
       if (op >= 24 && op <= 27) {
         const unsigned rm = (insn >> 16) & 31;
         const unsigned rn = (insn >> 5) & 31;
         const unsigned rd = insn & 31;
-        const unsigned kind = op - 24;  // 0: gt, 1: hi, 2: lt, 3: lo
-        const bool signed_cmp = (kind & 1) == 0;  // gt and lt compare as signed
-        const bool greater = (kind & 2) == 0;      // gt and hi take the greater
         const uint64_t a = rn == 31 ? m.sp : m.regs[rn];
         const uint64_t b = rm == 31 ? m.sp : m.regs[rm];
-        uint64_t flags, result;
-        if (insn & 0x80000000u) {  // the whole register
-          const uint64_t diff = a - b;
-          flags = (static_cast<uint64_t>(diff >> 63) << 3) |
-                  (static_cast<uint64_t>(diff == 0) << 2) |
-                  (static_cast<uint64_t>(a >= b) << 1) |
-                  static_cast<uint64_t>(((a ^ b) & (a ^ diff)) >> 63);
-          const bool ordered =
-              signed_cmp ? static_cast<int64_t>(a) > static_cast<int64_t>(b) : a > b;
-          const bool lesser =
-              signed_cmp ? static_cast<int64_t>(a) < static_cast<int64_t>(b) : a < b;
-          result = greater ? (ordered ? a : b) : (lesser ? a : b);
-        } else {
-          const uint32_t x = static_cast<uint32_t>(a), y = static_cast<uint32_t>(b);
-          const uint32_t diff = x - y;
-          flags = (static_cast<uint64_t>(diff >> 31) << 3) |
-                  (static_cast<uint64_t>(diff == 0) << 2) |
-                  (static_cast<uint64_t>(x >= y) << 1) |
-                  static_cast<uint64_t>(((x ^ y) & (x ^ diff)) >> 31);
-          const bool ordered =
-              signed_cmp ? static_cast<int32_t>(x) > static_cast<int32_t>(y) : x > y;
-          const bool lesser =
-              signed_cmp ? static_cast<int32_t>(x) < static_cast<int32_t>(y) : x < y;
-          result = greater ? (ordered ? x : y) : (lesser ? x : y);
-        }
-        m.pstate = (m.pstate & ~0xf0000000ull) | (flags << 28);
+        const uint64_t result = slice_ops::cssc_minmax(op, a, b, (insn & 0x80000000u) != 0);
         if (rd != 31) m.regs[rd] = result;
         g_last_detail = result;
         m.pc += 4;
@@ -582,44 +557,17 @@ bool emulate_one(ucontext_t* uc) {
     }
     if ((insn & 0xfff00000u) == 0x11c00000u || (insn & 0xfff00000u) == 0x91c00000u) {
       // The select with an immediate: what the compiler of the A20 Pro emits in place of a
-      // compare, a move of the immediate and a conditional select. The same library in the
-      // firmware of another phone (one without the slice) has those three instructions; the
-      // register takes the greater or the smaller of the two, and the flags are the ones of
-      // the compare. The bits 20:18 say which of the four kinds it is: gt, hi, lt and lo.
-      // The bit 31 of the instruction says whether the compare is of the whole register.
+      // compare, a move of the immediate and a conditional select. It is the same minimum
+      // and the same maximum of FEAT_CSSC, and like them it does not write the flags. The
+      // bits 20:18 say which of the four kinds it is (the same four in the same order), and
+      // the bit 31 of the instruction says whether the compare is of the whole register.
       const unsigned kind = (insn >> 18) & 7;
       const unsigned rn = (insn >> 5) & 31;
       const unsigned rd = insn & 31;
       const uint64_t imm = (insn >> 10) & 0x3fu;
-      const bool signed_cmp = (kind & 1) == 0;  // gt and lt compare as signed
-      const bool greater = (kind & 2) == 0;      // gt and hi take the greater
       const uint64_t value = rn == 31 ? m.sp : m.regs[rn];
-      uint64_t flags, result;
-      if (insn & 0x80000000u) {  // the whole register is compared
-        const uint64_t diff = value - imm;
-        flags = (static_cast<uint64_t>(diff >> 63) << 3) |
-                (static_cast<uint64_t>(diff == 0) << 2) |
-                (static_cast<uint64_t>(value >= imm) << 1) |
-                static_cast<uint64_t>(((value ^ imm) & (value ^ diff)) >> 63);
-        const bool ordered =
-            signed_cmp ? static_cast<int64_t>(value) > static_cast<int64_t>(imm) : value > imm;
-        const bool lesser =
-            signed_cmp ? static_cast<int64_t>(value) < static_cast<int64_t>(imm) : value < imm;
-        result = greater ? (ordered ? value : imm) : (lesser ? value : imm);
-      } else {  // the lower half of it
-        const uint32_t half = static_cast<uint32_t>(value);
-        const uint32_t diff = half - static_cast<uint32_t>(imm);
-        flags = (static_cast<uint64_t>(diff >> 31) << 3) |
-                (static_cast<uint64_t>(diff == 0) << 2) |
-                (static_cast<uint64_t>(half >= imm) << 1) |
-                static_cast<uint64_t>(((half ^ imm) & (half ^ diff)) >> 31);
-        const bool ordered =
-            signed_cmp ? static_cast<int32_t>(half) > static_cast<int32_t>(imm) : half > imm;
-        const bool lesser =
-            signed_cmp ? static_cast<int32_t>(half) < static_cast<int32_t>(imm) : half < imm;
-        result = greater ? (ordered ? half : imm) : (lesser ? half : imm);
-      }
-      m.pstate = (m.pstate & ~0xf0000000ull) | (flags << 28);
+      const uint64_t result =
+          slice_ops::cssc_minmax_imm(24 + kind, value, imm, (insn & 0x80000000u) != 0);
       if (rd != 31) m.regs[rd] = result;
       g_last_detail = result;
       m.pc += 4;

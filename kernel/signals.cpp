@@ -1477,6 +1477,119 @@ static void dump_crashing_image(uint64_t pc) {
   }
 }
 
+// The dyld's own allocator, seen from the outside. The dyld keeps a pool of memory in
+// a section of its own image (lsl/Allocator.h: the Pool, and the AllocationMetadata that
+// chains the free blocks), and every object the dyld makes for the guest lives in it. A
+// chain of free blocks that does not add up is the reason for a fault far away, so the
+// state of the pool is written down whenever it changes: the moment it stops making sense
+// is then in the log, and not only the state it had when the fault came.
+namespace {
+
+struct PoolLayout {
+  uint64_t data = 0, data_size = 0;    // the segment's __data: the pool object is there
+  uint64_t alloc = 0, alloc_size = 0;  // the segment's __allocator: the pool's memory
+};
+
+// Where the pool is in the image of the cache's dyld. It is looked for once: the load
+// commands of the image do not change while it runs.
+bool pool_layout(PoolLayout& out) {
+  static PoolLayout cached;
+  static bool have_cached = false;
+  static bool found = false;
+  if (have_cached) {
+    out = cached;
+    return found;
+  }
+  have_cached = true;
+  const uint64_t mh_addr = loader::g_cache.dyld_mh;
+  if (!mh_addr) return false;
+  uint32_t mh[8];
+  if (!read_guest(mh_addr, mh, sizeof mh) || mh[0] != 0xfeedfacf) return false;
+  static uint8_t cmds[1u << 16];
+  const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
+  if (!read_guest(mh_addr + sizeof mh, cmds, size)) return false;
+  for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
+    uint32_t cmd, len;
+    memcpy(&cmd, cmds + at, 4);
+    memcpy(&len, cmds + at + 4, 4);
+    if (len < 8 || len > size - at) break;
+    if (cmd == 0x19 && len >= 72 && !memcmp(cmds + at + 8, "__TPRO_CONST", 12)) {
+      uint32_t nsects = 0;
+      memcpy(&nsects, cmds + at + 64, 4);
+      for (uint32_t i = 0; i < nsects && i < 16; ++i) {
+        const uint8_t* s = cmds + at + 72 + i * 80;
+        char sect[17] = {0};
+        memcpy(sect, s, 16);
+        uint64_t addr = 0, ssize = 0;
+        memcpy(&addr, s + 32, 8);
+        memcpy(&ssize, s + 40, 8);
+        if (!strcmp(sect, "__data")) {
+          cached.data = addr;
+          cached.data_size = ssize;
+        } else if (!strcmp(sect, "__allocator")) {
+          cached.alloc = addr;
+          cached.alloc_size = ssize;
+        }
+      }
+    }
+    at += len;
+  }
+  found = cached.alloc != 0;
+  out = cached;
+  return found;
+}
+
+// The state of the pool, written down when it changes.
+void dump_pool_state(const char* tag) {
+  PoolLayout lay;
+  if (!pool_layout(lay)) return;
+  // The pool object is the one in __data that holds the pool's own memory (at +0x20).
+  uint64_t pool_obj = 0;
+  for (uint64_t off = 0; off + 8 <= lay.data_size && off < 0x200; off += 8) {
+    uint64_t v = 0;
+    if (!read_guest(lay.data + off, &v, 8)) break;
+    if (v == lay.alloc) {
+      pool_obj = lay.data + off - 0x20;
+      break;
+    }
+  }
+  uint64_t now[16] = {0};
+  size_t n = 0;
+  if (pool_obj) {
+    read_guest(pool_obj, now, 0x40);
+    n = 8;
+  }
+  read_guest(lay.alloc, now + n, 0x40);
+  n += 8;
+  static uint64_t prev[16] = {0};
+  static bool have_prev = false;
+  if (have_prev && !memcmp(prev, now, sizeof now)) return;
+  memcpy(prev, now, sizeof now);
+  have_prev = true;
+
+  logf("ikernel: the dyld's pool (%s): the memory at %#llx, %llu bytes", tag,
+       (unsigned long long)lay.alloc, (unsigned long long)lay.alloc_size);
+  if (pool_obj) {
+    logf("ikernel:   the pool object at %#llx: the allocator %#llx, its own block %#llx, "
+         "the previous pool %#llx, the last free metadata %#llx, the memory %#llx+%#llx, "
+         "the high water mark %#llx, the flags %llu %llu %llu",
+         (unsigned long long)pool_obj, (unsigned long long)now[0], (unsigned long long)now[1],
+         (unsigned long long)now[2], (unsigned long long)now[3], (unsigned long long)now[4],
+         (unsigned long long)now[5], (unsigned long long)now[6],
+         (unsigned long long)(now[7] & 0xff), (unsigned long long)((now[7] >> 8) & 0xff),
+         (unsigned long long)((now[7] >> 16) & 0xff));
+  }
+  const uint64_t* md = now + (pool_obj ? 8 : 0);
+  logf("ikernel:   the first metadata: the previous %#llx (%s), the next %#llx (%s%s)",
+       (unsigned long long)md[0], (md[0] & 1) ? "is the pool" : "is a metadata",
+       (unsigned long long)md[1], (md[1] & 1) ? "the space is used" : "the space is free",
+       (md[1] & 2) ? ", it is the last of the pool" : "");
+  logf("ikernel:   what the pool handed out first: %#llx %#llx %#llx %#llx %#llx %#llx",
+       md[2], md[3], md[4], md[5], md[6], md[7]);
+}
+
+}  // namespace
+
 // The shared cache's header, written out: the map of the cache dyld is running from.
 // dyld reads the image list from it, and the list is empty in a crash like this one,
 // so the header is the thing to look at.
@@ -1701,6 +1814,14 @@ extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
       logf("ikernel: the guest's fast call %u: x16 %llu, back to %#llx", n,
            (unsigned long long)m.regs[16], (unsigned long long)m.pc);
     }
+  }
+  // The state of the dyld's own allocator, every time the guest comes into the kernel:
+  // it is written down when it changes, so the moment the pool stops making sense is in
+  // the log and not only the state it had when the fault came.
+  {
+    static std::atomic<uint32_t> seen{0};
+    const uint32_t n = seen.fetch_add(1, std::memory_order_relaxed);
+    if (n < 512) dump_pool_state("the fast call");
   }
   call_enter(th, uc);
   trap::dispatch(uc);

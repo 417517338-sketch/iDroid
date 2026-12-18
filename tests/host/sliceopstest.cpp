@@ -106,6 +106,44 @@ void test_abs() {
         "abs of the largest number is itself");
 }
 
+// The four kinds of the minimum and the maximum of FEAT_CSSC, with the words the
+// compiler itself emits for them (the guest's dyld has 80 of them).
+void test_minmax() {
+  // umin x0,x1,x2 = 0x9ac26c20, umax x3,x4,x5 = 0x9ac56483, smin = 0x9ac868e6,
+  // smax = 0x9acb6149: the opcode of each of them, as the kernel decodes it.
+  check(opcode(0x9ac26c20u) == 27, "umin is the opcode 27 (the lesser, unsigned)");
+  check(opcode(0x9ac56483u) == 25, "umax is the opcode 25 (the greater, unsigned)");
+  check(opcode(0x9ac868e6u) == 26, "smin is the opcode 26 (the lesser, signed)");
+  check(opcode(0x9acb6149u) == 24, "smax is the opcode 24 (the greater, signed)");
+  // The immediate form says which of the four it is in bits 20:18: umax x3,x4,#0x10 is
+  // 0x91c44083, and the kind is 1, which is the opcode 25.
+  check(((0x91c44083u >> 18) & 7) + 24 == 25, "the immediate form's kind is the same four");
+
+  const uint64_t minus1 = 0xffffffffffffffffull;
+  check(cssc_minmax(24, minus1, 1, true) == 1, "smax of -1 and 1 is 1");
+  check(cssc_minmax(25, minus1, 1, true) == minus1, "umax of -1 and 1 is -1");
+  check(cssc_minmax(26, minus1, 1, true) == minus1, "smin of -1 and 1 is -1");
+  check(cssc_minmax(27, minus1, 1, true) == 1, "umin of -1 and 1 is 1");
+  check(cssc_minmax(24, 3, 3, true) == 3, "smax of two equal numbers is that number");
+  check(cssc_minmax(27, 3, 3, true) == 3, "umin of two equal numbers is that number");
+  // The 32-bit form compares the lower halves only, and its result is 32 bits wide.
+  check(cssc_minmax(24, 0xffffffffull, 1, false) == 1, "smax w of -1 and 1 is 1");
+  check(cssc_minmax(25, 0xffffffffull, 1, false) == 0xffffffffull, "umax w of -1 and 1 is -1");
+  check(cssc_minmax(26, 0xffffffffull, 1, false) == 0xffffffffull, "smin w of -1 and 1 is -1");
+  check(cssc_minmax(27, 0xffffffffull, 1, false) == 1, "umin w of -1 and 1 is 1");
+  check(cssc_minmax(27, 0x1ffffffffull, 1, false) == 1, "umin w ignores the upper half");
+  // The immediate form: the same four, with the immediate as the second operand.
+  check(cssc_minmax_imm(25, 3, 10, true) == 10, "umax of 3 and 10 is 10");
+  check(cssc_minmax_imm(25, 30, 10, true) == 30, "umax of 30 and 10 is 30");
+  check(cssc_minmax_imm(27, 3, 10, true) == 3, "umin of 3 and 10 is 3");
+  check(cssc_minmax_imm(26, 0xffffffffffffffffull, 10, true) == 0xffffffffffffffffull,
+        "smin of -1 and 10 is -1");
+  // The smallest negative number has no positive counterpart: it is its own absolute value.
+  check(cssc_minmax(25, 0x8000000000000000ull, 1, true) == 0x8000000000000000ull,
+        "umax of the smallest number and 1 is the smallest number");
+  check(cssc_minmax(24, 0x8000000000000000ull, 1, true) == 1, "smax of the smallest number and 1 is 1");
+}
+
 }  // namespace
 
 int main() {
@@ -113,6 +151,7 @@ int main() {
   test_ctz();
   test_cnt();
   test_abs();
+  test_minmax();
   printf("sliceopstest: %s\n", g_fails ? "FAILED" : "all ok");
   return g_fails ? 1 : 0;
 }

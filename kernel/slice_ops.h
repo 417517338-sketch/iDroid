@@ -82,4 +82,41 @@ inline uint64_t abs64(uint64_t x) {
   return (x & 0x8000000000000000ull) ? 0ull - x : x;
 }
 
+// The compare and select of the slice: the four kinds of the minimum and the maximum of
+// FEAT_CSSC. The opcode is 24 (the greater one, signed), 25 (the greater one, unsigned),
+// 26 (the lesser one, signed) and 27 (the lesser one, unsigned). The compiler's own
+// assembler says so: umin x0,x1,x2 is 0x9ac26c20, umax x3,x4,x5 is 0x9ac56483,
+// smin x4,x5,x6 is 0x9ac868e6 and smax is 0x9acb6149. The immediate form (0x11c0 and
+// 0x91c0) says which of the four it is in bits 20:18, the same four in the same order.
+//
+// These instructions produce the value and nothing else: they do not write the flags
+// (Armv8.7-A, FEAT_CSSC: "the CSSC instructions do not mutate flags"). The compiler
+// emits them exactly where the flags of an earlier compare must survive, so the kernel
+// must not touch the flags either.
+inline bool cssc_signed(unsigned op) { return (op & 1) == 0; }        // 24 and 26
+inline bool cssc_takes_greater(unsigned op) { return (op & 2) == 0; }  // 24 and 25
+
+// The value of the instruction: the greater or the lesser of the two, signed or unsigned.
+// The 32-bit form compares the lower halves only, and its result is 32 bits wide.
+inline uint64_t cssc_minmax(unsigned op, uint64_t a, uint64_t b, bool is64) {
+  if (!is64) {
+    a = static_cast<uint32_t>(a);
+    b = static_cast<uint32_t>(b);
+  }
+  bool a_less;
+  if (is64) {
+    a_less = cssc_signed(op) ? static_cast<int64_t>(a) < static_cast<int64_t>(b) : a < b;
+  } else {
+    const uint32_t x = static_cast<uint32_t>(a), y = static_cast<uint32_t>(b);
+    a_less = cssc_signed(op) ? static_cast<int32_t>(x) < static_cast<int32_t>(y) : x < y;
+  }
+  if (cssc_takes_greater(op)) return a_less ? b : a;
+  return a_less ? a : b;
+}
+
+// The same, with the second operand an immediate in bits 15:10.
+inline uint64_t cssc_minmax_imm(unsigned op, uint64_t value, uint64_t imm, bool is64) {
+  return cssc_minmax(op, value, imm, is64);
+}
+
 }  // namespace idroid::slice_ops

@@ -106,6 +106,10 @@ def main():
     ap.add_argument("--section", action="store_true")
     ap.add_argument("--slide", type=lambda x: int(x, 0), default=0,
                     help="the slide the image was mapped at (the addresses are slid)")
+    ap.add_argument("--cache", type=lambda x: int(x, 0), default=None,
+                    help="the addresses are in the shared cache's dyld: the copy of the same "
+                         "build that is on the disk is at this slide, so its symbols can be used "
+                         "(the cache's dyld is at 0x18047d000)")
     args = ap.parse_args()
     s = Syms(args.file)
     if not s.syms:
@@ -115,6 +119,7 @@ def main():
     if args.at is not None:
         addrs.append(args.at)
     for a in addrs:
+        a = a - (args.cache or 0)
         a = a - args.slide
         o = s.owner(a)
         if o:
