@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b85</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b86</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -31,68 +31,63 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b85</h1>
-<p class="sub"><b>b84 的假设被 b84 的日志推翻了</b>：那个上游的
-<code>CA_DISABLE_ASYNCHRONOUS=1</code> 确实送到了每个访客程序，SpringBoard 却在<b>一字不差</b>的
-同一个异常上死。真正的死因是 <b>Core Animation 说「Camera」这个名字不合法</b>——
-平台给它的<b>名字表是空的</b>。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b86</h1>
+<p class="sub"><b>b85 的补丁没打上</b>：内核在日志里说「不是认识的那一处」——
+Mach-O 里<b>段名是大写、节名是小写</b>（<code>__TEXT</code> 段里的代码那一节叫 <code>__text</code>），
+b85 拿节名去比段名，于是一节也没匹配上、一个字也没改。
+b86 改成<b>按可执行段扫</b>（和 fast-svc 改缓存同一套判据），并用真缓存字节离线复核过。</p>
 
-<div class="ok"><b>与 b72–b84 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b85.apk</code><br>
-<b>不用重装固件</b>（b85 只改内核）。</div>
+<div class="ok"><b>与 b72–b85 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b86.apk</code><br>
+<b>不用重装固件</b>（b86 只改内核）。</div>
 
 <h2>这一轮的关键数字</h2>
 <table>
-<tr><th></th><th>b81</th><th>b83</th><th>b84</th></tr>
-<tr><td>SIGSEGV</td><td>60</td><td><b>0</b></td><td><b>0</b></td></tr>
-<tr><td>SIGILL</td><td>0</td><td><b>0</b></td><td><b>0</b></td></tr>
-<tr><td>那个环境变量</td><td>—</td><td>没设</td><td><b>设了（无用）</b></td></tr>
-<tr><td>SpringBoard</td><td>没到</td><td>死于 CASecureIndicatorLayerInvalidName</td><td><b>死于同一句</b></td></tr>
+<tr><th></th><th>b84</th><th>b85</th></tr>
+<tr><td>SIGSEGV / SIGILL</td><td>0 / 0</td><td><b>0 / 0</b></td></tr>
+<tr><td>那个补丁</td><td>（没有）</td><td><b>写了，但没打上</b></td></tr>
+<tr><td>SpringBoard</td><td>死于 CASecureIndicatorLayerInvalidName</td><td><b>死于同一句</b></td></tr>
 </table>
 
-<h2>★ 真相：名字表是空的</h2>
-<p>异常还是那句：<code>*** Terminating app due to uncaught exception
-'CASecureIndicatorLayerInvalidName', reason: 'Invalid indicator name Camera' ***</code>。
-反汇编 CoreAnimation 里判断名字的那处代码（x1 缓存，QuartzCore + 0x185150）：</p>
-<pre>ldr  x8, [x8, #0xa98]   ; 平台那张名字表的指针
-cbz  x8, → CA 自己那份名单   ; 表没有时走这条
-bl   &lt;查表&gt;              ; 表有时走这条：查表，答案在 w0
-...
-adrp x2, ...             ; CA 自己那份名单：四个名字
-  Microphone  MicrophoneAccessibility  Camera  FaceID</pre>
-<p>⇒ 表<b>非空</b>（所以走了查表那条路），而查表说「Camera」不认 ⇒ <b>表里没有 Camera</b>。</p>
-<p>崩溃前 1600 行，访客打开了 ExclaveOS cryptex 里的两个目录：</p>
-<pre>ikernel: open /private/preboot/Cryptexes/ExclaveOS/.../SILManagerAssets.framework/
-ikernel: open /private/preboot/Cryptexes/ExclaveOS/.../SILManagerComponent.framework/secureindicatorassets/</pre>
-<p>两行后面都<b>没有</b> <code>failed</code>（内核解析失败会打）⇒ 目录在，里面却没有资产文件。
-⇒ 表的来源是 <b>ExclaveOS cryptex 的 secure indicator assets</b>，
-而我们的固件表里 Duo 只有 System 卷与 OS cryptex，<b>没有 ExclaveOS 那个</b>。</p>
+<h2>★ 病根（没变）</h2>
+<p>CoreAnimation 判断「Camera」这个名字时，平台给它的<b>名字表是空的</b>——
+表来自 <b>ExclaveOS cryptex</b> 的 secure indicator assets，而我们的根里没有那个 cryptex
+（固件表里 Duo 只有 System 卷 + OS cryptex）。⇒ 每个名字都不合法 ⇒
+SpringBoard 每次启动都死在 <code>'Invalid indicator name Camera'</code>。</p>
+<p>好消息：<b>CA 自带那份名单就在它自己的镜像里</b>（四个 <code>__cfstring</code>，
+相邻的四个：0x1E22588B0 / 8D0 / 8F0 / 990）。</p>
 
-<h2>b85 改的：内核在缓存里改那三处字</h2>
-<p>内核在把缓存映射进来之后，改<b>自己那份页</b>里的三处字（0x1843e517c = QuartzCore + 0x18517c）：</p>
+<h2>那三处字（0x1843e517c = QuartzCore + 0x18517c）</h2>
 <pre>改前                          改后
 1400001f  b    &lt;站点+0x7c&gt;    3100041f  cmn  w0, #1        ; 表不认这个名字（-1）？
 12800000  mov  w0, #-1        540003c1  b.ne &lt;站点+0x7c&gt;   ; 认得：它的答案就是类型
 1400001d  b    &lt;站点+0x7c&gt;    14000001  b    &lt;站点+0xc&gt;    ; 不认：去问 CA 自己那份名单</pre>
-<p>语义只变一处：<b>平台表里没有的名字，再去 CA 自己的名单里找一次</b>；
-两边都没有 ⇒ 照旧抛异常。编码由 clang 21 判定（<code>cmn w0,#1</code> = 0x3100041F）。</p>
-<p>站点<b>按形状找，不按地址</b>：那三个字 ＋ 前面那个 <code>bl</code> ＋ 后面那个 <code>adrp</code>；
-在 x1 缓存的 QuartzCore 全文（4,673,232 B）里只出现一次。别的缓存的 CA 不是这个形状，就一个字也不改。</p>
+<p>语义只变一处：<b>平台表里没有的名字，再去 CA 自己的名单里找一次</b>；两边都没有 ⇒ 照旧抛异常。
+编码由 clang 21 判定（<code>cmn w0,#1</code> = 0x3100041F）。站点<b>按形状找，不按地址</b>。</p>
+
+<h2>b86 改的</h2>
+<ol>
+<li><b>kernel/loader.cpp</b>：按<b>可执行段</b>扫（<code>initprot &amp; 4</code>），不再拿节名比段名；</li>
+<li>映像路径用 <code>strstr</code> 找 <code>QuartzCore.framework/QuartzCore</code>；</li>
+<li>找不到时的日志多带两个数（QuartzCore 找到没有、扫了几节）⇒ 下一轮不用再猜。</li>
+</ol>
+
+<h2>离线复核（真缓存字节 + 新逻辑）</h2>
+<pre>section __text  addr 0x184261e48 size 0x3fa6d8 -&gt; FOUND  (site 0x1843e517c)
+其余 7 节 -&gt; 无假阳性；sections of code scanned: 8</pre>
 
 <h2>下一轮</h2>
 <p>若仍死于同一句异常 ⇒ 那四个名字里其实没有「Camera」，下一步是改<b>抛异常那一处</b>（让 CA 拿着 -1 继续）。
-再往后是两件大事：<b>x1 缓存的 no-GPU 补丁集</b>（CA 走 Metal 路径而无 Metal 设备，
-后面还会撞 <code>push_surface</code> 的断言，x1 的断言在 0x1842da9a4），
-以及<b>把 ExclaveOS cryptex 装进根</b>——那才是病根，b85 的补丁是绕开它。</p>
+再往后：<b>x1 缓存的 no-GPU 补丁集</b>，以及<b>把 ExclaveOS cryptex 装进根</b>——那才是病根。</p>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b85）</span></a>
-  <a href="IDuo-v0.8-b85.apk"><b>IDuo-v0.8-b85.apk</b><span>APK · 0.9-55-gDUO / 234 · 与 b72–b84 同签名</span></a>
-  <a href="IDuo-v0.8-b84.apk"><b>IDuo-v0.8-b84.apk</b><span>上一版（b84）· 0.9-54-gDUO / 233 · 同签名</span></a>
-  <a href="交接_b85.md"><b>交接_b85.md</b><span>这一版：名字表为什么是空的、那三处字、b86 怎么办</span></a>
-  <a href="交接_b84.md"><b>交接_b84.md</b><span>上一版：SpringBoard 的死因与 x1 缓存没打补丁的证据</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 31 节 = 这一轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b85.patch"><b>idroid-duo-v0.9-min-b85.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b86）</span></a>
+  <a href="IDuo-v0.8-b86.apk"><b>IDuo-v0.8-b86.apk</b><span>APK · 0.9-56-gDUO / 235 · 与 b72–b85 同签名</span></a>
+  <a href="IDuo-v0.8-b85.apk"><b>IDuo-v0.8-b85.apk</b><span>上一版（b85）· 0.9-55-gDUO / 234 · 同签名</span></a>
+  <a href="交接_b86.md"><b>交接_b86.md</b><span>这一版：补丁为什么没打上、段名与节名、离线复核</span></a>
+  <a href="交接_b85.md"><b>交接_b85.md</b><span>上一版：名字表为什么是空的、那三处字</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 31/32 节 = 这两轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b86.patch"><b>idroid-duo-v0.9-min-b86.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>
   <a href="triage.sh"><b>triage.sh</b><span>日志包自检：包里有什么、关键行在哪</span></a>

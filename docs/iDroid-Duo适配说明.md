@@ -4151,3 +4151,63 @@ c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti tests/host/secureindicatortest.cp
 ★ 只改内核，**不用重装固件**；签名固定，`adb install -r` 直接覆盖安装。
 ★ 本轮的硬指标：**SpringBoard 不再死于 `CASecureIndicatorLayerInvalidName`**。
 ★ 若仍死于同一句异常 ⇒ 那四个名字里没有 "Camera"，下一步是改抛异常那一处（见交接_b85.md 第 13 节）。
+
+### 32. b86：补丁没打上（段名与节名）⇒ 按可执行段扫
+
+#### 32.1 症状
+
+b85 的日志（2026-12-19 08:22 收到）里，内核说的是：
+
+```
+ikernel: CA's check of the names of the secure indicators is not the one known:
+         the table of the platform decides alone
+```
+
+⇒ 那三处字**没有改到**；SpringBoard 照旧死在 `CASecureIndicatorLayerInvalidName`（第 39069 行）。
+
+#### 32.2 原因：Mach-O 的段名是大写、节名是小写
+
+b85 的内核拿**节名**去比段名 `"__TEXT"`，而 x1 缓存里 QuartzCore 的 __TEXT 段里，
+代码那一节叫 **`__text`**（小写）⇒ 一节也没匹配上 ⇒ 一个字也没改。
+
+（顺带查到：那四个名字常量是 QuartzCore 自己 `__AUTH_CONST` 里的四个 `__cfstring`，相邻的四个：
+0x1E22588B0 / 8D0 / 8F0 / 990 ⇒ **CA 自带这份名单就在它的镜像里**。）
+
+#### 32.3 b86 改的
+
+1. 按**可执行段**扫（`initprot & 4`，和 fast-svc 改缓存同一套判据），它的每一节都扫；
+2. 映像路径用 `strstr` 找 `QuartzCore.framework/QuartzCore`；
+3. 找不到时的日志带上 `QuartzCore found/not in the cache` 与扫过的节数；
+4. **遍历映像的代码搬进 `kernel/secure_indicator.h`**，内核与单测跑**同一份**：
+   `walk_code_sections()`（走 Mach-O 的 load commands，把可执行段的每一节交出来）＋ `find()`。
+   单测 **17 条**，其中几条拿**同形状的假 Mach-O** 走一遍（段名 `__TEXT`、代码那节叫 `__text`）——
+   **b85 那个错正是被这几条挡住的**。
+
+#### 32.4 离线复核（真缓存字节 + 新逻辑）
+
+```
+section __text  addr 0x184261e48 size 0x3fa6d8 -> FOUND  (site 0x1843e517c)
+其余 7 节 -> 无假阳性；sections of code scanned: 8
+（这一遍用的是内核那份代码本身，不是另写一份模拟的）
+```
+
+#### 32.5 b85 日志里的其它
+
+signal 11 = 0、signal 4 = 0、signal 5 = 8、abort = 3；`Terminating app` 仍只有 1 次。
+新出现 `calaccessd`（pid 141）也死于 `abort()`（无 ObjC 异常），与本轮无关，先记着。
+
+#### 32.6 b86 的交付
+
+| 东西 | 值 |
+|---|---|
+| 版本名 / 版本号 | 0.9-56-gDUO / 235 |
+| APK | `IDuo-v0.8-b86.apk`，md5 `691df372dcc1817bc2743936c6e394dc`，26,711,699 字节 |
+| 补丁 | `idroid-duo-v0.9-min-b86.patch`（基线 upstream v0.9 = aece28c） |
+| 仓库提交 | `d8cc8b6`（b86 的内核改动）、`243b74a`（b85 的）、`b74ac27`（b85 的文档） |
+| 固定下载地址 | https://www.chsrus.com/iDroid-Duo/IDuo-latest.apk |
+| 资料空间 | /iDroid-Duo/ |
+
+★ 只改内核，**不用重装固件**；签名固定，`adb install -r` 直接覆盖安装。
+★ 本轮硬指标：**SpringBoard 不再死于 `CASecureIndicatorLayerInvalidName`**。
+★ 装机后先看日志里有没有这一行（有 ⇒ 补丁打上了）：
+`ikernel: the names of the secure indicators: CA's own list is asked too (at 0x…)`
