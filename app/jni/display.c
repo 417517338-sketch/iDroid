@@ -666,6 +666,8 @@ static void serve(int fd) {
         // The host hides the layer: the panel link's pictures under it show. Its frame stays,
         // released when the next one replaces it. The panel draws the link's pictures again
         // (DisplayLink.onScreen), and is told when the next frame is on the glass, as for the first.
+        // Said: a hidden layer takes every frame of the host's, and the screen stays as it was.
+        LOGI("display link: the host hides the layer");
         if (fence >= 0) close(fence);
         pthread_mutex_lock(&g_lock);
         g_hidden = 1;
@@ -682,6 +684,11 @@ static void serve(int fd) {
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
       if (b && g_layer) ++g_frames;
+      // The frames the host sends, and their size: the picture's size is the guest's
+      // own, and the panel's is this device's. Said for the first ones and then once
+      // a second, so that a log says what came and what did not.
+      if (b && g_layer && (g_frames <= 8 || (g_frames % 60) == 0))
+        LOGI("display link: frame %lld: %u x %u", (long long)g_frames, b->width, b->height);
       if (b && g_layer && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
         resized = g_size_changed;

@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/system_properties.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -72,6 +73,9 @@ class DisplayOut {
     std::lock_guard<std::mutex> hold(lock_);
     ++presented_;
     hidden_ = false;
+    // A present is a picture's way to the app: the count is said on it as well, so that
+    // a picture that never arrives is said too.
+    summary_locked(now());
   }
 
   // The layer hides until the next present: the screen is the panel link's (a picture the CPU
@@ -97,10 +101,19 @@ class DisplayOut {
   AImageReader* make_reader(ANativeWindow** window) {
     // On ARM Mali with PanVK over mali_kbase, COMPOSER_OVERLAY selects vendor AFBC/tiled
     // layouts that SurfaceFlinger shows black; linear uncompressed buffers stay zero-copy.
+    // The device's own driver on a Mali (a MediaTek's, say) is no better: the platform
+    // gives such a layer a buffer of the vendor's own layout (in two planes, at times),
+    // and the runtime that draws the guest's picture into that buffer cannot copy into
+    // it (its TexelPitch is not built): the screen stays black. A plain buffer is asked
+    // for on that GPU, as the PanVK path already does.
+    const bool mali = mali_gpu();
     const uint64_t usage = panvk_
         ? (AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
-        : (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
+        : mali ? (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
+               : (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
+    say_("the display: an image reader of %u x %u, usage %#llx%s", width_, height_,
+         (unsigned long long)usage, mali ? " (a plain buffer: the GPU is Mali's)" : "");
     AImageReader* reader = nullptr;
     media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
                                                       AIMAGE_FORMAT_RGBA_8888, usage, kImages, &reader);
@@ -163,6 +176,8 @@ class DisplayOut {
   void reset_counts_locked(double since) {
     since_ = since;
     frames_ = presented_ = released_ = dropped_ = waited_ = 0;
+    dropped_no_link_ = dropped_no_layer_ = dropped_hidden_ = dropped_no_buffer_ = 0;
+    dropped_no_id_ = dropped_send_ = dropped_no_image_ = 0;
   }
 
   static void release_buffers(const std::vector<AHardwareBuffer*>& buffers) {
@@ -212,6 +227,60 @@ class DisplayOut {
     return id;
   }
 
+  // Whether the device's GPU is ARM's Mali: such a platform gives a layer that may be
+  // overlaid a buffer of its own layout, and a copy into that buffer is refused.
+  static bool mali_gpu() {
+    static const bool mali = [] {
+      for (const char* key : {"ro.hardware.egl", "ro.hardware.vulkan", "ro.board.platform"}) {
+        char value[PROP_VALUE_MAX] = {0};
+        __system_property_get(key, value);
+        if (strstr(value, "mali") || strstr(value, "mtk")) return true;
+      }
+      return false;
+    }();
+    return mali;
+  }
+
+  // What the platform gave us: the buffer a frame is in, its format, its use, its row
+  // and how many planes it has. The runtime that draws the guest's picture into it must
+  // copy into it, and a buffer that is not a plain one (a vendor's tiled or two-plane
+  // layout) is refused by that copy: the screen stays black. Said once, and again when
+  // it changes.
+  void describe(AHardwareBuffer* buffer) {
+    AHardwareBuffer_Desc d = {};
+    if (AHardwareBuffer_describe(buffer, &d) != AMEDIA_OK) return;
+    const uint32_t stride = d.planes && d.planeCount ? d.planes[0].rowStrideInBytes : 0;
+    const uint32_t layers = d.planes && d.planeCount ? d.planes[0].layerCount : 0;
+    if (d.format == described_format_ && d.usage == described_usage_ && d.width == described_width_ &&
+        d.height == described_height_ && stride == described_stride_ && layers == described_layers_ &&
+        d.planeCount == described_planes_)
+      return;
+    described_format_ = d.format;
+    described_usage_ = d.usage;
+    described_width_ = d.width;
+    described_height_ = d.height;
+    described_stride_ = stride;
+    described_layers_ = layers;
+    described_planes_ = d.planeCount;
+    say_("the display: a buffer of %u x %u, format %u, usage %#x, %u bytes a row, %u plane(s) of %u",
+         d.width, d.height, d.format, d.usage, stride, d.planeCount, layers);
+  }
+
+  // What the display did in the last second: the frames that got to the app, and where
+  // the ones that did not went. Said on a present as well, so that a picture that never
+  // arrives is said too.
+  void summary_locked(double t) {
+    if (!since_) since_ = t;
+    if (t - since_ < 1.0) return;
+    say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u waits "
+         "for release, %zu held; dropped: %u no link, %u no layer, %u hidden, %u no buffer, %u no id, "
+         "%u not sent, %u no image)",
+         frames_, t - since_, presented_, released_, dropped_, waited_, held_.size(), dropped_no_link_,
+         dropped_no_layer_, dropped_hidden_, dropped_no_buffer_, dropped_no_id_, dropped_send_,
+         dropped_no_image_);
+    reset_counts_locked(t);
+  }
+
   // The reader's thread: a frame the library presented.
   void image_available(AImageReader* source) {
     std::unique_lock<std::mutex> hold(lock_);
@@ -227,6 +296,7 @@ class DisplayOut {
     int fence = -1;
     media_status_t r = AImageReader_acquireNextImageAsync(source, &image, &fence);
     if (r != AMEDIA_OK || !image) {
+      ++dropped_no_image_;
       if (++failures_ <= 5) say_("the display: no image of a presented frame (%d)", r);
       return;
     }
@@ -250,13 +320,22 @@ class DisplayOut {
     }
     AHardwareBuffer* buffer = nullptr;
     if (link_ < 0 || !showing_ || hidden_ || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !buffer) {
+      // Which of the four it was: the frame is of no use to the app without the link,
+      // without a layer to show it in, or with the layer hidden; the buffer itself may
+      // be no buffer. The reason is counted, so that the count says where the frames go.
+      if (link_ < 0) ++dropped_no_link_;
+      else if (!showing_) ++dropped_no_layer_;
+      else if (hidden_) ++dropped_hidden_;
+      else ++dropped_no_buffer_;
       AImage_deleteAsync(image, fence);
       ++dropped_;
       return;
     }
+    describe(buffer);
     const uint64_t id = buffer_id_locked(source, buffer);
     if (!id) {
       // A transient platform error must not mix native and generated IDs.
+      ++dropped_no_id_;
       if (++failures_ <= 5) say_("the display: cannot get a buffer ID");
       AImage_deleteAsync(image, fence);
       ++dropped_;
@@ -295,6 +374,9 @@ class DisplayOut {
     }
     if (!ok) {
       // An IDBF header may have arrived without its handle. Restart the packet stream.
+      ++dropped_send_;
+      say_("the display: the frame of the buffer %llu did not get to the app",
+           (unsigned long long)id);
       shutdown(link_, SHUT_RDWR);
       AImage_deleteAsync(image, fence);
       ++dropped_;
@@ -303,14 +385,7 @@ class DisplayOut {
     if (fence >= 0) close(fence);
     held_[seq] = image;
     ++frames_;
-    const double t = now();
-    if (!since_) since_ = t;
-    if (t - since_ >= 1.0) {
-      say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u waits "
-          "for release, %zu held)",
-          frames_, t - since_, presented_, released_, dropped_, waited_, held_.size());
-      reset_counts_locked(t);
-    }
+    summary_locked(now());
   }
 
   // The relay, for as long as it lives, again and again: the app may come and go.
@@ -460,4 +535,9 @@ class DisplayOut {
   uint32_t seq_ = 0;
   double since_ = 0;
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
+  uint32_t dropped_no_link_ = 0, dropped_no_layer_ = 0, dropped_hidden_ = 0, dropped_no_buffer_ = 0;
+  uint32_t dropped_no_id_ = 0, dropped_send_ = 0, dropped_no_image_ = 0;
+  int32_t described_format_ = -1;
+  uint32_t described_usage_ = 0, described_width_ = 0, described_height_ = 0;
+  uint32_t described_stride_ = 0, described_layers_ = 0, described_planes_ = 0;
 };

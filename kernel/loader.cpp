@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "ca_budget.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "gpu.h"
@@ -33,7 +34,6 @@
 namespace idroid::loader {
 
 bool g_dyld_probes = false;
-bool g_cpu_compositor = false;
 
 // The guest address of the dyld's image table, once it has been filled.
 static uint64_t g_all_image_info = 0;
@@ -347,7 +347,6 @@ void make_dynamic_region(const char* guest_dir) {
 // another cache: left alone.
 void restore_metal_compositor() {
   struct Word { uint64_t addr; uint32_t patched, original; };
-  g_cpu_compositor = false;
   static const Word kWords[] = {
       {0x184301BB4, 0x140DBE09, 0xD503237F},  // AccelServer::renderer: b sw_renderer / pacibsp
       {0x1846BA540, 0xD2800000, 0xD503237F},  // CAMetalContextCreate: mov x0, #0 / pacibsp
@@ -356,9 +355,15 @@ void restore_metal_compositor() {
   for (const Word& w : kWords) {
     auto* p = reinterpret_cast<uint32_t*>(w.addr);
     if (!vm::range_in_guest(w.addr, 4) || (*p != w.patched && *p != w.original)) {
-      logf("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
-      logf("ikernel: CA_DISABLE_ASYNCHRONOUS=1 is given to the guest's programs");
-      g_cpu_compositor = true;
+      // Another cache: its renderer is left as it is, and nothing is known of it.
+      // It may be a cache whose CA was never patched for the CPU (the A20 Pro's:
+      // fwprep leaves the x1 cache alone, tools/fwprep/cache.go), and its window
+      // server then draws with Metal, as any other phone's does. The words of the
+      // known cache say nothing of that, so the variable that turns Core Animation's
+      // asynchronous layers off is not given either: that path is the one of the CPU
+      // renderer, and this guest is on the GPU. The app gives the variable when it
+      // knows the guest draws on the CPU.
+      logf("ikernel: the cache's QuartzCore is not the one known: its renderer is left as it is");
       return;
     }
   }
@@ -765,6 +770,59 @@ void patch_secure_indicator_names() {
   patch_pages_words(patches);
 }
 
+// CoreAnimation gives a synchronous request to the render server five seconds: the
+// budget is the shorter of the caller's own timeout and five seconds, and the request
+// is given up when the deadline is past (kernel/ca_budget.h has the place and its
+// words). On this host the first request waits for the device (the Metal device is
+// made, and the pipeline's first use is compiled), so five seconds is too short: the
+// request is given up and the daemon that asked for it (chronod) aborts. The budget is
+// made forty seconds, as upstream does for the phone cache (tools/fwprep/cache.go,
+// the QuartzCore query_displays): the retry interval, the success path and the
+// permanent errors stay the same. The place is found by its shape, so a cache whose CA
+// is another one is left as it is.
+void patch_ca_retry_budget() {
+  const uint64_t base = g_cache.base;
+  if (!base) return;
+  uint32_t images[2];  // imagesOffset, imagesCount
+  memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
+  if (images[1] > 20000) return;
+
+  std::vector<std::pair<uint64_t, uint32_t>> patches;
+  bool found_image = false;
+  size_t sections = 0;
+  for (uint32_t idx = 0; idx < images[1]; ++idx) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
+    const char* name = reinterpret_cast<const char*>(base + info.path_offset);
+    if (!strstr(name, "QuartzCore.framework/QuartzCore")) continue;
+    found_image = true;
+
+    const uint8_t* header = reinterpret_cast<const uint8_t*>(info.address);
+    if (!secure_indicator::is_macho64(header, 32)) continue;
+    uint32_t sizeofcmds = secure_indicator::macho_sizeofcmds(header);
+    if (sizeofcmds > (1u << 20)) continue;
+    secure_indicator::walk_code_sections(header, 32 + sizeofcmds,
+        [&](uint64_t saddr, uint64_t ssize, const char* sectname) {
+          (void)sectname;
+          if (ssize < 16 || !vm::range_in_guest(saddr, ssize)) return;
+          ++sections;
+          long off = ca_budget::find(reinterpret_cast<const uint8_t*>(saddr), ssize);
+          if (off < 0) return;
+          uint64_t site = saddr + off;
+          patches.emplace_back(site, ca_budget::kFortySeconds);
+          logf("ikernel: CA's budget for a synchronous request: five seconds become forty (at %#llx)",
+               (unsigned long long)site);
+        });
+  }
+  if (patches.empty()) {
+    logf("ikernel: CA's budget for a synchronous request is not the one known: it stays as it is "
+         "(QuartzCore %s, %zu sections of code)",
+         found_image ? "found" : "not in the cache", sections);
+    return;
+  }
+  patch_pages_words(patches);
+}
+
 }  // namespace
 
 // The image table the dyld reads as its first act, and the kernel's notifier in it.
@@ -1007,6 +1065,7 @@ void map_shared_cache(const char* guest_dir) {
   if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();
   patch_secure_indicator_names();
+  patch_ca_retry_budget();
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;

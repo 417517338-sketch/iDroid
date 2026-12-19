@@ -278,18 +278,13 @@ int guest_env(const char* gpath, const char** out) {
     if (!replaced) out[n++] = g_guest_env[i];
   }
   if (g_panel_env) out[n++] = g_panel_env;
-  // The guest's window server composites in software (the cache's QuartzCore is not the
-  // one known, so the Metal compositor could not be put back): Core Animation's
-  // asynchronous layers are the ones that need a GPU, and without them the path that ends
-  // backboardd (CA::OGL::AsynchronousNode::retain_surface -> push_surface, ogl-context.cpp)
-  // is not taken. The app sets the variable when it knows the guest draws on the CPU; the
-  // kernel knows it as well, and the kernel's word is the one that counts.
-  if (loader::g_cpu_compositor) {
-    bool have = false;
-    for (int i = 0; i < n; ++i)
-      if (std::string_view(out[i]).starts_with("CA_DISABLE_ASYNCHRONOUS=")) have = true;
-    if (!have && n < 19) out[n++] = "CA_DISABLE_ASYNCHRONOUS=1";
-  }
+  // The guest's window server composites in software when there is no GPU's host for it:
+  // Core Animation's asynchronous layers are the ones that need a GPU, and without them
+  // the path that ends backboardd (CA::OGL::AsynchronousNode::retain_surface ->
+  // push_surface, ogl-context.cpp) is not taken. The app knows whether the guest draws
+  // on the CPU and gives the variable that turns them off; the kernel does not guess: a
+  // cache whose CA is another one (the A20 Pro's) is on the GPU, and its window server
+  // draws with Metal.
   // The Maps widget can request a snapshot before loading Metal. Load its MapKit
   // adapter at exec, only where installed and without replacing a developer's override.
   if (identity::phone() &&
