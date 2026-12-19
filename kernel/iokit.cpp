@@ -850,6 +850,59 @@ void set_prop(Value& dict, const char* key, Value val) {
 
 namespace {
 
+// The value of a property, for a log: a scalar as it is, a dictionary as its entries (one
+// level down), an array as how many elements it has.
+std::string prop_value(const Value& v, int depth = 0) {
+  switch (v.t) {
+    case Value::kBool: return v.b ? "true" : "false";
+    case Value::kNumber: {
+      char b[64];
+      if (v.is_float()) {
+        snprintf(b, sizeof b, "%.4f", v.real());
+        return b;
+      }
+      snprintf(b, sizeof b, "%llu (0x%llx)", (unsigned long long)v.num, (unsigned long long)v.num);
+      return b;
+    }
+    case Value::kString: return v.s;
+    case Value::kDict: {
+      if (depth >= 2) return "(...)";
+      std::string out;
+      for (const auto& c : v.dict) {
+        std::string cv = prop_value(c.second, depth + 1);
+        if (cv.empty()) continue;
+        out += (out.empty() ? "" : ", ") + c.first + "=" + cv;
+        if (out.size() > 800) { out += ", ..."; break; }
+      }
+      return out;
+    }
+    case Value::kArray: return std::to_string(v.arr.size()) + " element(s)";
+    default: return "";
+  }
+}
+
+// A display property that names a pixel format, and the 8-bit one ('BGRA') to put in its
+// place: a guest that composites into a 8-bit framebuffer gives the runtime a linear
+// texture to copy into, and a quarter of the bytes to move.
+bool pixel_format_prop(const std::string& name) { return name.find("PixelFormat") != std::string::npos; }
+
+// A display property that says the display has the extended colours ('P3'): a flag's bit 3
+// (tools/fwprep/cache.go, where the copy that is sent to the apps keeps the bit and the
+// window server's own does not) and a name of its own. It is what chooses the framebuffer's
+// format: with it the guest composites into a float one (40 MB a frame), without it into an
+// 8-bit one (10 MB).
+bool extended_colour_prop(const std::string& name) {
+  if (name.find("Extended") == std::string::npos) return false;
+  return name.find("Color") != std::string::npos || name.find("Colour") != std::string::npos;
+}
+
+// A display property that is a set of flags: the window server's flags about the display are
+// in one of them, and their bit 3 is the extended colours.
+bool flags_prop(const std::string& name) { return name.find("Flag") != std::string::npos; }
+
+// The bit for the extended colours in the window server's flags.
+constexpr uint64_t kExtendedColourBit = 0x8;
+
 // The display's own words about colour, format and planes, for a log: they say whether the
 // guest composites into a deep framebuffer.
 std::string display_words(const Value& props) {
@@ -928,9 +981,46 @@ void sync_display_timing() {
     // What this display says about colour and format: the firmware's own words (a foldable's
     // inner screen has extended colour, an outer one has not).
     logf("ikernel: the display %s: %s", n.name.c_str(), display_words(n.props).c_str());
+    // All of them, and the mode the display is in: that is where the guest learns the format
+    // it composites into.
+    logf("ikernel: the display %s: all of it: %s", n.name.c_str(), prop_value(n.props).c_str());
+    for (auto& kv : n.props.dict) {
+      if (kv.second.t == Value::kBool) {
+        // The display's own 'extended colours': off, so the guest composites into an 8-bit
+        // framebuffer and not into a float one.
+        if (extended_colour_prop(kv.first) && kv.second.b) {
+          logf("ikernel: the display %s: %s was true, now false", n.name.c_str(), kv.first.c_str());
+          kv.second.b = false;
+        }
+        continue;
+      }
+      if (kv.second.t != Value::kNumber || kv.second.is_float()) continue;
+      // A pixel format: the 8-bit one ('BGRA') in its place.
+      if (pixel_format_prop(kv.first)) {
+        logf("ikernel: the display %s: %s was 0x%llx, now 0x%llx ('BGRA')", n.name.c_str(), kv.first.c_str(),
+             (unsigned long long)kv.second.num, 0x42475241ull);
+        kv.second = make_num(0x42475241, 32);
+        continue;
+      }
+      // The window server's flags: their bit 3 is the extended colours, and it is what
+      // chooses the framebuffer's format.
+      if (flags_prop(kv.first) && (kv.second.num & kExtendedColourBit)) {
+        logf("ikernel: the display %s: %s was 0x%llx, now 0x%llx (the extended colours are off)",
+             n.name.c_str(), kv.first.c_str(), (unsigned long long)kv.second.num,
+             (unsigned long long)(kv.second.num & ~kExtendedColourBit));
+        kv.second.num &= ~kExtendedColourBit;
+      }
+    }
     Value* timings = find_mut(n.props, "TimingElements");
     if (!timings || timings->t != Value::kArray || timings->arr.empty()) continue;
     Value& elem = timings->arr[0];
+    logf("ikernel: the display %s: its mode: %s", n.name.c_str(), prop_value(elem).c_str());
+    for (auto& kv : elem.dict) {
+      if (!pixel_format_prop(kv.first) || kv.second.t != Value::kNumber) continue;
+      logf("ikernel: the display %s: its mode's %s was 0x%llx, now 0x%llx ('BGRA')", n.name.c_str(),
+           kv.first.c_str(), (unsigned long long)kv.second.num, 0x42475241ull);
+      kv.second = make_num(0x42475241, 32);
+    }
     if (g_panel_width && g_panel_height) {
       if (Value* ha = find_mut(elem, "HorizontalAttributes")) {
         set_prop(*ha, "Active", make_num(w, 32));
