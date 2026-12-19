@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b100</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b101</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -33,80 +33,98 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b100</h1>
-<p class="sub"><b>桌面出来了</b>（第一次真的进了 iOS 主屏），但<b>触摸没反应、滑动没反应、帧率 1 fps</b>。
-pkg99 的日志把时间花在哪说清了：<b>内核的上屏只花 20–70 ms，GPU 每个命令缓冲只跑 0.4 ms，
-交付 0–8 ms —— 慢的是访客自己隔好几秒才提交一批活</b>。
-b100 不猜：<b>把运行时（reims-vgpu）自己的日志打开</b>（它默认是关的），
-再让宿主说出每个进程的<b>节拍</b>、让内核说出<b>触摸队列的账本</b>。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b101</h1>
+<p class="sub">b100 那次<b>又卡在苹果 logo</b>：整场只有 <b>6 次 swap</b>（b99 是 411 次）。
+pkg100 的日志把原因钉死了：<b>访客的命令缓冲不是被设备算完的，是被内核的「上屏」事件放出来的</b>——
+完成到的那一刻（t≈52 s）正好是内核 swap 6 的那一刻（t≈51.9 s）。
+根因是内核把<b>「上一帧退役事件」绑死在「下一帧上屏」上</b>，而访客的下一帧在 GPU 上等的正是这个事件
+⇒ <b>死等</b>。b101 把退役事件改成<b>上屏 16 ms 后就发</b>，把环打断。</p>
 
-<div class="ok"><b>与 b72–b99 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b100.apk</code><br>
-<b>不用重装固件</b>（b100 只换 GPU 宿主与内核里的诊断与一处 HID 标志）。</div>
+<div class="ok"><b>与 b72–b100 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b101.apk</code><br>
+<b>不用重装固件</b>（b101 只改内核与 GPU 宿主）。</div>
 
-<h2>pkg99 的证据：慢的不是我们这一侧</h2>
-<pre>frames: 2 swaps in 9232 ms; … for the picture 39 ms each (longest 48); 530+40 8698+48
-   ↑上屏只 39 ms          ↑两次 SwapEnd 之间隔了 8.7 秒（访客不产帧）
-the GPU: 30582 backboardd: 2 command buffers in 3.44 s, 0.8 ms of the GPU's time (longest 0.4)
-delivery: … each seen this long after the GPU ended it: p50 4 ms, max 5 ms
-a wait for completions held 1000 ms (30582 backboardd): the count was 27, now 27   ← 169/180 次空等
-grep -c "has not completed" gpu-host.log = 0    ← 没有缓冲被卡住超过 5 秒</pre>
+<h2>pkg100 的证据</h2>
+<pre>the pace of 25680 backboardd: 0 completions (the last 355991 ms ago), 0 publishes (the last 407919 ms ago)
+calls: 25680 backboardd: 0 in 1.00 s      ← 所有客户端一起停，一个调用都没有
+the GPU: 25680 backboardd: 4 command buffers in 8.49 s, 1.6 ms of the GPU's time
+delivery: 4 completions over a 8.7 s window, … p50 0 ms     ← GPU 只跑 1.6 ms，完成 8.7 秒后才到
+frames: 2 swaps in 41071 ms                ← 内核：41 秒里只有 2 次换帧，之后 360 秒一次也没有
+hid: the queue of the service 28: 119 reports, 118 notices, 0 lost; the guest has read 15576 of 15708 bytes</pre>
 <ul>
-<li>上屏（等 GPU 事件 + present）<b>20–70 ms</b>：内核这一侧不慢；</li>
-<li>GPU 每个缓冲 <b>0.4 ms</b>、交付 <b>0–8 ms</b>：设备也不慢，是<b>没事干</b>；</li>
-<li>访客的完成计数<b>卡在 27</b>：访客的完成线程 1 秒一次地空等；</li>
-<li>看门狗 <b>0 次</b>：没有命令缓冲被卡住，是<b>访客隔很久才提交一批</b>。</li>
+<li><b>6 次 swap</b>：访客这一场<b>没走到桌面</b>（日志末尾还在 dyld 映射共享缓存、扩展被反复拉起）；</li>
+<li>GPU 自己只跑 <b>1.6 ms</b>、交付 <b>0 ms</b>，完成却<b>8.7 秒后</b>才到
+    ⇒ 命令缓冲被挂在<b>事件</b>上；</li>
+<li>完成到的那一刻 = 内核上屏的那一刻 ⇒ <b>是内核的上屏事件把它放出来的</b>；</li>
+<li>触摸 <b>0 lost</b>、访客把队列读完了 ⇒ <b>「触摸没反应」是画面不动</b>，不是 HID 坏。</li>
 </ul>
 
-<h2>触摸：送到了内核，但访客可能读不动队列</h2>
-<pre>touches: 136 moves in 1023 ms; as they arrived 95 within 1 ms of the one before, longest gap 200.4 ms
-touches: 222 moves in 1007 ms; …    touches: 77 moves in 1086 ms; …</pre>
-<ul>
-<li>这行日志<b>只在「队列已映射 + 通知端口已设」之后</b>才打 ⇒ 访客的 backboardd 确实打开了
-    触摸屏服务、映射了报告队列、设了通知端口，事件也写进了队列并发过通知；</li>
-<li>但队列只有 <b>64 KiB</b>，一次触摸报告 <b>1.1 KiB</b> ⇒ 访客 1 fps 读不动的话，
-    <b>0.4 秒就满</b>，后面的事件被丢；<b>「down」一丢，访客只看到一堆 move ⇒ 看起来完全没反应</b>。</li>
-</ul>
+<h2>那个环：上一帧退役 ← 下一帧上屏 ← 访客交帧 ← 下一帧完成 ← 上一帧退役</h2>
+<pre>内核 show_swaps() 原来只在 swap N+1 上屏时才发 swap N 的信号事件：
+    // The surfaces of the swap before are off the glass.
+    for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
+    shown = std::move(swap.signals);
 
-<h2>b100 改了什么</h2>
+而访客的下一帧在 GPU 上等的正是这个事件（运行时补丁原话：
+"A compositor's frame waits for its surface to be off the glass"）。
+⇒ 访客画 N+1 → 等 N 退役 → N 退役等 N+1 上屏 → N+1 上屏等访客交帧
+  → 交帧等 N+1 完成 → 完成等 N 退役。死等。
+
+b99 有 411 次 swap ⇒ 环不断被打破，凑出过 12 fps；b100 只有 6 次 ⇒ 一次也没打破。</pre>
+<p>公开资料与这条一致：iOS 的 CoreAnimation 用 <code>IOMobileFramebufferSwapWait</code>（<b>选择子 6</b>）
+问内核「这一帧退役了吗」来决定帧缓冲能不能复用
+（viva-gpu 对 iOS 16.7.16 的逆向：<code>selector 6 must return kIOReturnBusy for a poll, or block
+when the no-block bit is clear, while the swap is still queued … or still the one being scanned out</code>）。</p>
+
+<h2>b101 改了什么</h2>
 <ol>
-<li><b>宿主：把运行时自己的日志打开</b>（<code>REIMS_VGPU_LOG=warn</code>，可用 <code>--env</code> 调高）。
-    运行时默认<b>一行都不写</b>；它 warn 级的那几行恰好是「<b>我卡在等谁 / 扣着谁</b>」：
-    <code>surface order: queue 0x…'s buffer 42 has been held 2s at its begin for …</code>；</li>
-<li><b>宿主：说出每个进程的节拍</b>——设备完成了几次、来宾发布了几次、上一次是多久前：
-    <code>the pace of 30582 backboardd: 6 completions (the last 41 ms ago), 13 publishes (the last 12 ms ago)</code>。
-    <b>一眼分清「来宾不提交」还是「设备不放」</b>；</li>
-<li><b>宿主：完成环里读了一半的记录重新读</b>，不再跳过（以前一条坏记录会让后面所有记录永远不被读到）；</li>
-<li><b>内核：触摸队列的账本</b>——写进去多少、通知了多少、丢了多少、<b>访客读到哪里了</b>：
-    <code>hid: the queue of the service 12: 136 reports, 3 notices, 0 lost; the guest has read 0 of 145152 bytes</code>；</li>
-<li><b>内核：手掌一律标记为「集合」</b>（<code>kOptCollection</code>，以前只在真 Mac 上加；来宾是 iOS，
-    没有它系统会把父事件当单个触点、忽略 finger 身份）；</li>
-<li><b>内核：说出显示那些我们「用零回答」的方法</b>（来宾的帧节奏可能就在等其中一个）。</li>
+<li><b>内核：帧上屏 16 ms（两个 120 Hz 帧）后就发退役事件</b>，不再只等下一帧；下一帧上屏时照旧再发一次（幂等）；
+    事件在换帧锁外发，不拖住换帧队列。⇒ 访客的下一帧不再被挂住，GPU 的完成按时到；</li>
+<li><b>宿主：完成环被套圈时读游标会退让</b>——b100 把越界判断改用「读到哪」，一旦成立就永远停读；
+    b101 让它跳到最后一圈的开头继续读，并打一行日志。</li>
 </ol>
+
+<h2>机型、显示尺寸与「Duo 的状态在左侧」</h2>
+<ul>
+<li><b>机型来自固件</b>：fwprep 读设备树的 <code>model</code>（Duo = <code>iPhone19,4</code>）写进访客根目录，
+    内核照读 —— <b>我们不编机型</b>；</li>
+<li><b>面板几何是我们内置的表</b>：<code>"iPhone19,4": {1878, 2670, 430}</code>（内屏）。
+    外屏 1398×2034@460 只写在注释里，<b>App 还没实现「折叠合上时选外屏」</b>；</li>
+<li>这次宿主窗口是 <b>1168×1712@440dpi</b>（小米 18 Fold 的<b>外屏</b>，折叠合着），
+    我们却发布<b>内屏 1878×2670</b> ⇒ <b>几何对不上</b>；</li>
+<li>「主页面像 iPhone」：访客从 IOMobileFramebuffer 的 user client 拿显示信息，
+    我们把 <b>15 个方法用零回答</b>（含 <code>3 GetLayerDefaultSurface</code>、<code>6 SwapWait</code>、
+    <code>72 Notifications</code>、<code>88 display type</code>），
+    按公开表 <code>88</code> 应当<b>把访客传的 display type 原样回给它</b>；</li>
+<li>「状态在左侧」是<b>展开</b>时的样子（竖屏书本式），<b>合上</b>时访客给的是外屏的窄布局。
+    访客按<b>自己的设备树 + clamshell 状态</b>决定布局，而公开表里的
+    <code>89 SetClamshellState</code>（合盖状态）<b>这一场访客根本没问过</b>
+    ⇒ 不是我们答错了，是<b>我们从没把宿主的折叠状态告诉访客</b>。</li>
+</ul>
 
 <h2>装机后请回答</h2>
 <ol>
-<li><b>桌面还在吗</b>？触摸有反应了吗（哪怕很慢）？</li>
-<li><code>gpu-host.log</code> 里的 <code>the pace of …</code>、
-    <code>reims-vgpu WARN reims_vgpu::graphics: …</code>（<b>最重要</b>：运行时自己说它卡在哪）；</li>
-<li><code>ikernel.log</code> 里的 <code>hid: the queue of the service …</code>（访客读没读队列）与
-    <code>frames: N swaps in M ms</code>。</li>
+<li><b>桌面出来了吗</b>？帧率浮层的 <code>Deliv … fps</code> 是多少？</li>
+<li><code>ikernel.log</code> 的 <code>frames: N swaps in M ms</code>：<b>窗口数应该明显变多</b>（b100 只有 6 次 swap）；</li>
+<li><code>gpu-host.log</code> 的 <code>the pace of …</code>：<code>completions</code> 不该长期为 0；
+    <code>a wait for completions held 1000 ms</code> 应该变少。</li>
 </ol>
 
 <h2>离线验收（全过）</h2>
-<pre>版本 0.9-70-gDUO / 249        签名与 b72–b99 相同
-libgpuhost.so 是我们的（b100 的运行时日志与节拍在里面）  libreims_vgpu.so / Metal bundle 是官方 v0.9 的
-宿主的 usage 仍是 0x103；b98/b99 的诊断都还在
-内核：触摸队列的账本 + 集合标志 + 显示方法的名字</pre>
+<pre>版本 0.9-71-gDUO / 250        签名与 b72–b100 相同
+libgpuhost.so 是我们的   libreims_vgpu.so / Metal bundle 是官方 v0.9 的
+内核：退役事件 16 ms 后就发（kRetireDelayMs）+ 下一帧上屏时照旧再发
+宿主：完成环套圈时读继续走</pre>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b100）</span></a>
-  <a href="IDuo-v0.8-b100.apk"><b>IDuo-v0.8-b100.apk</b><span>APK · 0.9-70-gDUO / 249 · 与 b72–b99 同签名</span></a>
-  <a href="IDuo-v0.8-b99.apk"><b>IDuo-v0.8-b99.apk</b><span>上一版（桌面第一次出来）· 0.9-69-gDUO / 248</span></a>
-  <a href="交接_b100.md"><b>交接_b100.md</b><span>这一版：pkg99 的判读与 b100 的四处改动</span></a>
-  <a href="交接_b99.md"><b>交接_b99.md</b><span>上一版：命令缓冲看门狗</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 47 节 = 这一轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b100.patch"><b>idroid-duo-v0.9-min-b100.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b101）</span></a>
+  <a href="IDuo-v0.8-b101.apk"><b>IDuo-v0.8-b101.apk</b><span>APK · 0.9-71-gDUO / 250 · 与 b72–b100 同签名</span></a>
+  <a href="IDuo-v0.8-b100.apk"><b>IDuo-v0.8-b100.apk</b><span>上一版（运行时日志与节拍）· 0.9-70-gDUO / 249</span></a>
+  <a href="IDuo-v0.8-b99.apk"><b>IDuo-v0.8-b99.apk</b><span>桌面第一次出来的那一版 · 0.9-69-gDUO / 248</span></a>
+  <a href="交接_b101.md"><b>交接_b101.md</b><span>这一版：pkg100 的判读、那个环、b101 的两处改动</span></a>
+  <a href="交接_b100.md"><b>交接_b100.md</b><span>上一版：pkg99 的判读</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 48 节 = 这一轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b101.patch"><b>idroid-duo-v0.9-min-b101.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="whoimage.py"><b>whoimage.py</b><span>离线：把访客地址定位到缓存里的镜像</span></a>
   <a href="logdis.py"><b>logdis.py</b><span>离线：把日志里的指令还原成反汇编</span></a>
   <a href="dis.py"><b>dis.py</b><span>离线：反汇编 crash-*-TEXT.bin 的任意偏移</span></a>

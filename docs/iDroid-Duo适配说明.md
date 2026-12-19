@@ -5200,3 +5200,121 @@ SpringBoard 停在 6、Spotlight 停在 0。
 | 签名 | 与 b72–b99 相同 ⇒ `adb install -r` 覆盖 |
 
 ★ 只改 GPU 宿主与内核 ⇒ **不用重装固件**。
+
+## 48. b101：退役事件的时机（pkg100 的判读与这一版的改动）
+
+日期：2026-12-19　　上一轮：b100（运行时日志 + 客户端节拍 + 完成环复读 + 触摸账本）
+
+### 48.1 pkg100：这次卡在 logo 的原因（可复核）
+
+**① 整场只有 6 次 swap。** 内核的换帧时间线（把 `frames: N swaps in T ms` 累加）：
+```
+   8.5s  swaps=3 (window 8467 ms)
+  51.9s  swaps=2 (window 41071 ms)      ← 接下来 41 秒只有 2 次
+  （之后 360 秒：一次也没有）
+```
+b99 那场是 **411 次**。⇒ 访客这一场**没走到桌面**（日志末尾还在 dyld 给新进程映射缓存、扩展被反复拉起）。
+
+**② 所有客户端的完成一起停。** b100 的节拍日志：
+```
+the pace of 25680 backboardd: 0 completions (the last 355991 ms ago), 0 publishes (the last 407919 ms ago)
+the pace of 25672 SpringBoard: 0 completions (the last 362257 ms ago), 0 publishes (the last 0 ms ago)
+calls: 25680 backboardd: 0 in 1.00 s   ← 一个调用都没有
+```
+（最后一行的「the last 0 ms ago」是打印的兜底：`last_publish_ns == 0` ⇒ **从来没发布过**。）
+
+**③ 设备在等，不是在算。**
+```
+the GPU: 25680 backboardd: 4 command buffers in 8.49 s, 1.6 ms of the GPU's time
+delivery: 4 completions over a 8.7 s window, … p50 0 ms, p95 17 ms
+```
+GPU 自己只跑 **1.6 ms**、交付 **0 ms**，完成却在 **8.7 秒后**才一齐到 ⇒
+**命令缓冲提交后被挂在某个事件上**（运行时把 `cb.encode_wait(event, value)` 编进了命令缓冲）。
+
+**④ 完成到的那一刻，正好是内核上屏的那一刻。** 完成出现在 t≈52 s，
+内核的 **swap 6 也在 t≈51.9 s** ⇒ **访客的命令缓冲是被内核的「上屏」事件放出来的。**
+
+**⑤ 触摸是通的。** `hid: the queue of the service 28: 119 reports, 118 notices, 0 lost;
+the guest has read 15576 of 15708 bytes` ⇒ **0 丢失**，访客把队列读完了；
+这一场没有 move 事件（用户是点，不是滑）⇒ **「触摸没反应」是画面不动，不是 HID 坏。**
+
+### 48.2 根因：内核把「上一帧退役」绑死在「下一帧上屏」上
+
+内核 `show_swaps()` 原来只在 **swap N+1 上屏** 时才发 swap N 的信号事件：
+
+```
+// The surfaces of the swap before are off the glass.
+for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
+shown = std::move(swap.signals);
+```
+
+而**访客的下一帧在 GPU 上等的正是这个事件**（运行时补丁 A-command-buffer-is-not-held-for-an-event-wait
+的原话：「A compositor's frame waits for its surface to be off the glass」）。于是成环：
+
+1. 访客画第 N+1 帧，命令缓冲等「第 N 帧退役」；
+2. 该事件等 **swap N+1 上屏** 才发；
+3. swap N+1 上屏等访客**交上第 N+1 帧**；
+4. 交帧等第 N+1 帧**完成**；
+5. 完成等第 1 步的事件。**⇒ 死等。**
+
+b99 的 411 次 swap 不断打破这个环，凑出过 `12 frames to the app in 1.03 s`（12 fps）；
+b100 的 6 次 swap 一次也没打破 ⇒ 全程停在 logo。
+
+公开资料与这条一致：iOS 的 CoreAnimation 用 `IOMobileFramebufferSwapWait`（**选择子 6**）
+问内核「这一帧退役了吗」来决定帧缓冲能不能复用
+（viva-gpu 对 iOS 16.7.16 的逆向：`selector 6 must return kIOReturnBusy for a poll, or block
+when the no-block bit is clear, while the swap is still queued … or still the one being scanned out`）。
+
+### 48.3 b101 的改动
+
+| 位置 | 改动 | 为什么 |
+|---|---|---|
+| `kernel/iokit.cpp` | swap N 的退役事件在**上屏 16 ms 之后**（两个 120 Hz 帧）就发，不再只等下一帧；下一帧上屏时照旧再发一次（幂等）；事件在换帧锁外发 | 打断 48.2 的环：访客的下一帧不再被上一帧的退役事件挂住，GPU 的完成按时到，swap 频率跟着访客的绘制速度上去 |
+| `gpu/host/gpu-host.cpp` | 完成环被访客的记录**套圈**时，读游标退到最后一圈的开头并打一行日志，**读继续走** | b100 把越界判断从「环的 producer」改成「读到哪」(`q.read_to`)，一旦成立就 `return false`，**那条队列的读会永远停住**（b100 没踩到，但隐患在） |
+
+### 48.4 机型、显示尺寸与「Duo 的状态在左侧」（回答用户的问题）
+
+- **机型由固件决定**：`tools/fwprep/identity.go` 读固件设备树的 `model` 属性
+  （Duo 的树 `DeviceTree.v68ap.im4p` → `model=iPhone19,4`）写进访客根目录的 `identity`，
+  内核 `kernel/identity.cpp` 的 `apply()` 读它。**我们不编机型。**
+- **面板几何是我们内置的表**：`"iPhone19,4": {1878, 2670, 430}`（**内屏**）。
+  表里注释写着外屏 1398×2034@460、「宿主折叠屏合上时由 App 选外屏」，但
+  **App（`app/src/dev/idroid/panel/Device.java`）只写了内屏，外屏那一半还没实现**。
+- **这次的实际几何**：宿主窗口 **1168×1712@440dpi**（logcat 的 `mBounds=Rect(0, 0 - 1168, 1712)`），
+  即小米 18 Fold 的**外屏**（折叠合着），而我们发布的是**内屏 1878×2670@120Hz**
+  ⇒ **几何对不上**（画面缩到外屏，访客按内屏布局）。
+- **「主页面像 iPhone」**：截图是 4 列图标 + 顶部状态栏 + dock，手机布局。
+  访客的 UIKit 从 IOMobileFramebuffer 的 user client 拿显示信息：
+  `GetDisplaySize`（我们给 1878×2670）、`GetDotPitch`（我们给 430），其余一堆方法**用零回答**。
+  按公开的完整选择子表（iOS 26.6/27.0），这一场被零答的是：
+  `3 GetLayerDefaultSurface`、`6 SwapWait`、`15 SetDebugFlags`、`17 SetGammaTable`、
+  `22 SetDisplayDevice`、`27 GetGammaTable`、`33 EnableDisableVideoPowerSavings`、
+  `50 SetBrightnessCorrection`、`57 GetColorRemapMode`、`68 SetParameter`、
+  `72 Enable/DisableNotifications`、`74 SupportedFrameInfo`、`79 GetBlock`、
+  `84 SetContrast`、`88 (display type)`。
+  **`88`（display type）零答尤其可疑**：公开实现 `s_map_display_type` 是把访客传进来的
+  scalar 写进 user client 再返回 0，即**原样回给它**。
+- **「状态在左侧」**：折叠屏**展开**时状态栏沿左边（竖屏、书本式），**合上**时访客给的是**外屏**的
+  窄布局（状态栏在上）。访客按**它自己的设备树 + clamshell 状态**决定布局；
+  公开表里还有 `89 SetClamshellState`（**合盖状态**），这一场**访客根本没问过它**
+  ⇒ 不是我们答错了，而是**我们从来没有把宿主折叠屏的开合状态告诉访客**。
+  下一步：宿主把折叠状态报给访客（`89`），并在外屏时发布**外屏**几何（1398×2034@460）。
+
+### 48.5 下一轮排队（不一次改多处）
+
+1. **选择子 6（SwapWait）**：按公开语义实现（轮询返回 `kIOReturnBusy`、不带 no-block 位就阻塞）；
+2. **选择子 72（通知）**：注册 vsync（type 5）回调并按面板节奏发通知——**访客显示链接的另一半**；
+3. **等完成的语义**：上游 v0.9 是**等到计数变化才回答**（超上限才 `kIOReturnAborted`），
+   我们自 e88be4c 起改成「1 秒后仍然成功、计数不变」，这是一处**与上游的偏离**，值得对照试；
+4. 显示几何与折叠状态（48.4）。
+
+### 48.6 交付
+
+| 东西 | 值 |
+|---|---|
+| 版本 | 0.9-71-gDUO / 250 |
+| APK | `IDuo-v0.8-b101.apk` |
+| 补丁 | `idroid-duo-v0.9-min-b101.patch` |
+| 签名 | 与 b72–b100 相同 ⇒ `adb install -r` 覆盖 |
+
+★ 只改内核与 GPU 宿主 ⇒ **不用重装固件**。

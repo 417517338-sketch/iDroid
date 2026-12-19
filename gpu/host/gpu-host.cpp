@@ -301,6 +301,7 @@ struct Queue {
   uint64_t read_to = 0;        // where its records were read to: a record that was not
                                 // whole is read again, not skipped
   uint64_t broken = 0;         // the records that were not whole, said once
+  uint64_t lapped = 0;         // the times its records lapped the read, said
   uint64_t completed = 0;      // the last command buffer its completion ring says is complete
   uint64_t posted_seen = 0;    // -v: the submission ring's producer at the last look (0: none yet)
   uint64_t last_posted = 0;     // the sequence number of the last command buffer posted on it
@@ -2261,7 +2262,15 @@ class Host {
 
   bool note_completed(Client& c, Queue& q, volatile uint8_t* complete, uint64_t producer) {
     const uint64_t data = q.create.complete_data_size;
-    if (!data || producer - q.read_to > data) return false;  // (overrun: nothing to read whole)
+    if (!data) return false;
+    if (producer - q.read_to > data) {
+      // The records lapped the read: the ones between the read and a ring ago are gone.
+      // The read goes on from the last ring's start, so it does not stop for good.
+      if (++q.lapped <= 3)
+        say("%s: the completion ring's records lapped the read: %llu bytes are gone; the read goes on",
+            c.name.c_str(), (unsigned long long)(producer - q.read_to - data));
+      q.read_to = producer - data;
+    }
     bool moved = false;
     uint64_t at = q.read_to;
     for (; at + 8 <= producer;) {

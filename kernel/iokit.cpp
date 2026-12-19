@@ -1941,28 +1941,59 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
   since = now, shown = queued = waited = longest = 0;
 }
 
+// The frame on the glass is retired this long after it was shown, and its event fired
+// then: the guest's next frame waits for that event on the GPU, and a guest that waits for
+// the next frame before it draws one waits for ever, the event having come with the frame
+// before. Two frames at the panel's 120 Hz.
+constexpr uint64_t kRetireDelayMs = 16;
+
 void* show_swaps(void*) {
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
+  uint64_t shown_due_ms = 0;     // when those signals are fired: the frame is retired
   bool settle = false;
   for (;;) {
     Swap swap;
+    std::vector<SwapEvent> retire;  // the signals that are due, fired outside the lock
     {
       std::unique_lock<std::mutex> hold(g_swaps_lock);
       while (g_swaps.empty()) {
         if (!settle) {
           g_swaps_changed.wait(hold);
-        } else if (g_swaps_changed.wait_for(hold, std::chrono::milliseconds(100)) == std::cv_status::timeout) {
-          // The last swap's picture is whole by now, where its event came before its copy.
-          // (And one the GPU's host shows itself is read once it stands still, by a client
-          // of the panel link that takes those: a tool's screenshot.)
-          settle = false;
-          hold.unlock();
-          hostlink::changed(g_front_on_host.load());
-          hold.lock();
+          continue;
         }
+        // The frame on the glass is retired: its event is fired, and the guest's next
+        // frame, which waits for that event on the GPU, is not held until the next swap.
+        const uint64_t now = frames_now_ms();
+        if (!shown.empty() && now >= shown_due_ms) {
+          retire = std::move(shown);
+          shown.clear();
+          shown_due_ms = 0;
+          break;
+        }
+        // How long to wait: until the retire event is due, or a tenth of a second.
+        auto wait = std::chrono::milliseconds(100);
+        if (!shown.empty()) {
+          const uint64_t left = shown_due_ms > now ? shown_due_ms - now : 0;
+          wait = std::chrono::milliseconds(left < 1 ? 1 : (left > 100 ? 100 : left));
+        }
+        if (g_swaps_changed.wait_for(hold, wait) != std::cv_status::timeout) continue;
+        if (!shown.empty()) continue;  // the retire event is not due yet: not settled
+        // The last swap's picture is whole by now, where its event came before its copy.
+        // (And one the GPU's host shows itself is read once it stands still, by a client
+        // of the panel link that takes those: a tool's screenshot.)
+        settle = false;
+        hold.unlock();
+        hostlink::changed(g_front_on_host.load());
+        hold.lock();
       }
-      swap = std::move(g_swaps.front());
-      g_swaps.pop_front();
+      if (retire.empty()) {
+        swap = std::move(g_swaps.front());
+        g_swaps.pop_front();
+      }
+    }
+    if (!retire.empty()) {
+      for (const SwapEvent& e : retire) gpu::event_signal(e.name, e.value);
+      continue;
     }
     if (swap.blank) {
       // The GPU's host shows the surface no longer, so the compositor may let go of it.
@@ -2007,6 +2038,9 @@ void* show_swaps(void*) {
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
     shown = std::move(swap.signals);
+    // And this frame's own event is fired when the frame is retired: a refresh period
+    // after it was shown, and not only when the next frame is on the glass.
+    shown_due_ms = frames_now_ms() + kRetireDelayMs;
     // And this swap's own, where the screen shows a copy of it the host's display made: a
     // phone's panel scans the surface out until the next swap, this one does not. The
     // compositor has two surfaces, and draws its next frame into the one the swap before
@@ -2016,6 +2050,7 @@ void* show_swaps(void*) {
     if (copied) {
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
+      shown_due_ms = 0;
     }
     settle = true;
   }
