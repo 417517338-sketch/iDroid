@@ -104,12 +104,18 @@ class DisplayOut {
     // The device's own driver on a Mali (a MediaTek's, say) is no better: the platform
     // gives such a layer a buffer of the vendor's own layout (in two planes, at times),
     // and the runtime that draws the guest's picture into that buffer cannot copy into
-    // it (its TexelPitch is not built): the screen stays black. The same usage the PanVK
-    // path asks for is asked for on any Mali, then.
+    // it (its TexelPitch is not built): the screen stays black.
+    //
+    // Neither of the two display-grade usages may be asked for on a Mali:
+    // COMPOSER_OVERLAY (a layer's own buffer) and GPU_FRAMEBUFFER (a buffer for the
+    // display) both make the platform answer with the panel's own format — here a
+    // 10-bit one in two planes (RGB10A8_2P_XR10, 550; five bytes a pixel, the guest's
+    // surface 24,704 KiB for 1878 x 2670), which is the format the guest is then told
+    // the display has, and a copy into it is refused. A plain, linear buffer is asked
+    // for instead: a sampled one the CPU may read, and nothing else.
     const bool mali = mali_gpu();
     const uint64_t usage = (panvk_ || mali)
-        ? (AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
-           AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
+        ? (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
         : (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
     say_("the display: an image reader of %u x %u, usage %#llx%s", width_, height_,
          (unsigned long long)usage, mali ? " (a plain buffer: the GPU is Mali's)" : "");
@@ -136,6 +142,12 @@ class DisplayOut {
       return nullptr;
     }
     ANativeWindow_setBuffersDataSpace(*window, ADATASPACE_SRGB);
+    // What the platform answers for the window: its size and the format of its
+    // buffers. The format says how many bytes a pixel takes: 1 is R8G8B8A8_UNORM (a
+    // linear 32-bit buffer), 550 the 10-bit one in two planes (the one the copy is
+    // refused for).
+    say_("the display: the window: %d x %d, its buffers' format %d", ANativeWindow_getWidth(*window),
+         ANativeWindow_getHeight(*window), ANativeWindow_getFormat(*window));
     return reader;
   }
 
