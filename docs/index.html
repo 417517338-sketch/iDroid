@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b88</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b89</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -33,71 +33,75 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b88</h1>
-<p class="sub"><b>GPU 路线：GPU 宿主自己重编了。</b>
-b87 查清了黑屏的根因——<b>访客的图画进了宿主显示缓冲，但那个缓冲是双平面的厂商布局，
-metal2vulkan 不往这种目标纹理里拷</b>。b88 把显示缓冲换成<b>线性的那一份</b>。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b89</h1>
+<p class="sub"><b>GPU 路线：显示缓冲不再要「显示级」的 usage。</b>
+b88 把 GPU 宿主重编了，Mali 也认出来了，但黑屏照旧——<b>平台给我们的显示缓冲是面板自己的
+10bit 双平面格式（550），访客的拷贝被 metal2vulkan 拒了</b>。
+b89 换掉那个 usage：只要一份<b>线性</b>的普通缓冲。</p>
 
-<div class="ok"><b>与 b72–b87 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b88.apk</code><br>
-<b>不用重装固件</b>（b88 只改内核、app 与 GPU 宿主）。</div>
+<div class="ok"><b>与 b72–b88 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b89.apk</code><br>
+<b>不用重装固件</b>（b89 只改 GPU 宿主）。</div>
 
-<h2>黑屏的根因（b87 的日志，逐字相同地重现了两次）</h2>
-<pre>metal2vulkan-runtime refused it (a two-plane texture's TexelPitch is not built)
-a buffer to texture copy of 1878x2222x1 texels ... into a texture of format 550 1878x2670x1, ... surface-image</pre>
+<h2>这一轮的因果链（钉死了）</h2>
+<pre>rvg_android_set_native_window(display->window());     // gpu-host.cpp:392
+rvg_android_replace_native_window(next_window);      // display_out.hpp:164</pre>
 <ul>
-<li>目标纹理 = <b>app 的显示缓冲</b>（GPU 宿主用 <code>AImageReader_newWithUsage</code> 建的，usage 带 <code>COMPOSER_OVERLAY</code>）。</li>
-<li><b>format 550 = <code>RGB10A8_2P_XR10</code></b> = 10bit <b>双平面</b>（上游自己的补丁里写明：<i>rt's texture over both planes</i>）。</li>
-<li>⇒ 这块联发科平台对 <code>COMPOSER_OVERLAY</code> 回的是厂商布局的缓冲 ⇒ 拷贝被拒 ⇒ 帧一帧也没到屏幕。</li>
+<li>访客画的<b>就是我们自己那个 AImageReader 的窗口</b>：宿主把窗口交给库，库据此建
+    <b>Vulkan surface 与 swapchain</b>。</li>
+<li>⇒ <b>swapchain 图像的格式 = 平台给我们这个窗口挑的缓冲格式</b>
+    ⇒ 访客的 surface 纹理就是那张图像（<code>format 550 1878x2670x1 … surface-image</code>，日志里一字不差）。</li>
+<li>平台为什么给 550：usage 带 <code>GPU_FRAMEBUFFER</code>(0x200) = 「给显示用的缓冲」
+    ⇒ 平台按面板自己的格式给（10bit 双平面 <code>RGB10A8_2P_XR10</code>，5 字节/像素）。</li>
+<li>⇒ 访客的线性 RGBA8 图往那张纹理里拷，被拒（<code>a two-plane texture's TexelPitch is not built</code>）
+    ⇒ <b>一帧也没上屏</b>。</li>
 </ul>
-<p><b>不是「Mali 不支持」</b>：上游明确支持 Mali，并把 MT6995/Mali-G2 Ultra NX 列为测试通过；
-这台设备上 GPU 那一层是通的（16676 次调用、2 个 render pass、4 次 draw、GPU 实跑 9.2 ms、递交到完成 p50 0 ms）。</p>
 
-<h2>b88 改了什么</h2>
-<ol>
-<li><b>GPU 宿主重编</b>（<code>libgpuhost.so</code>）：识别到 Mali 就<b>不要</b> <code>COMPOSER_OVERLAY</code>，
-    改用上游在 Mali 上验证过的那份线性零拷贝缓冲（<code>GPU_FRAMEBUFFER|GPU_SAMPLED_IMAGE|CPU_READ_OFTEN</code> = 0x303）。</li>
-<li>宿主<b>说出 GPU 的名字</b>（平台属性 + 设备信息里的 Vulkan deviceName），识别错了也看得见。</li>
-<li>每个丢弃分支的<b>计数器</b>（b87 就加了，这次进了包）：帧去哪了、丢在哪一步，一目了然。</li>
-<li>app 侧<b>逐帧</b>打「帧号 + 尺寸」。</li>
-</ol>
-<p>★ 上游那套兜底<b>全都够不着 x1</b>（PanVK 专属的缓冲选择、fwprep 按地址注入的补丁、x1 的 CPU 回退字），
-详见 <code>交接_b88.md</code>。</p>
+<h2>b89 改了什么</h2>
+<table>
+<tr><th></th><th>b88</th><th>b89</th></tr>
+<tr><td>usage（Mali 上）</td><td>0x303</td><td><b>0x103</b>（去掉 <code>GPU_FRAMEBUFFER</code>）</td></tr>
+<tr><td>平台给的缓冲</td><td>面板自己的 10bit 双平面（550）</td><td><b>应当是线性的（格式 1）</b></td></tr>
+<tr><td>新日志</td><td>—</td><td><code>the display: the window: W x H, its buffers' format N</code></td></tr>
+</table>
+<p>两个显示级 usage 都会引出面板格式：<code>COMPOSER_OVERLAY</code>(0x800) 与 <code>GPU_FRAMEBUFFER</code>(0x200)。
+现在只要 <code>GPU_SAMPLED_IMAGE|CPU_READ_OFTEN</code>(0x103)——<b>一份普通的线性缓冲</b>。</p>
 
-<h2>这一版的 GPU 库换成了 upstream v0.9 的</h2>
-<p>官方 release 的 GPU 库（v0.8 的）<b>比我们的树旧</b>：它缺一个符号，链接不过。
-upstream <b>v0.9</b> 的库与我们的树<b>同一个 pin、同一套补丁</b>（已逐字比对）⇒ ABI 天然匹配。
-所以 b88 = 官方基座换成 v0.9 的 APK（带来它的 GPU 库与 Metal bundle），<b>GPU 宿主用我们的</b>。</p>
+<div class="warn"><b>本轮拿到的日志与上一轮逐字节相同</b>（gpu-host.log / ikernel.log / logcat.txt 的 md5 全一样），
+是重试产物，设备上装的还是 b88 ⇒ 没有新信息。</div>
 
-<h2>装机后请回答四件事</h2>
+<h2>装机后请回答五件事</h2>
 <ol>
 <li><b>屏幕有画面了没有？</b></li>
 <li>logcat 里有没有 <code>display link: frame N: W x H</code>？</li>
 <li>gpu-host.log 里有没有 <code>the display: N frames to the app</code>？</li>
 <li>还有没有 <code>refused it (a two-plane texture's TexelPitch is not built)</code>？</li>
+<li><b><code>the display: the window: …, its buffers' format ?</code> 是几？</b>（1 = 线性，550 = 还是双平面）</li>
 </ol>
-<p>（第 4 条若还在，说明识别没生效——日志里那行 <code>the platform's own name of the GPU: …</code> 会告诉我们它把 GPU 叫成了什么。）</p>
+<p>第 5 条是这一轮的关键读数：若仍是 550，下一版就用
+<code>ANativeWindow_setBuffersGeometry(…, WINDOW_FORMAT_RGBA_8888)</code> 强行要线性。</p>
 
 <h2>离线验收（全过）</h2>
-<pre>版本 0.9-58-gDUO / 237        签名与 b72–b87 相同（SHA-256 dc07d8cc…7839）
-libgpuhost.so 是我们的（539,360 B）      libreims_vgpu.so 是官方 v0.9 的
-宿主导入的每个 rvg_* 在库里都有             Metal bundle 是官方 v0.9 的（wire-version-3）
+<pre>版本 0.9-59-gDUO / 238        签名与 b72–b88 相同（SHA-256 dc07d8cc…7839）
+APK 26,953,950 B              md5 2d18a5949648db3e5cdb78a2e7b96484
+libgpuhost.so 是我们的（539,832 B）   libreims_vgpu.so 是官方 v0.9 的
+宿主导入的每个 rvg_* 在库里都有          Metal bundle 是官方 v0.9 的（wire-version-3）
 
-反汇编（我们编出来的宿主）：
-353a0: ldrb w9, [x19, #0x30]    ; panvk_ 标志
-353a4: mov  w10, #0x900         ; COMPOSER_OVERLAY 那条
-353a8: mov  w11, #0x303         ; 线性零拷贝那条
-353b8: orr  w9, w9, w8          ; panvk_ 或 mali
-     ⇒ Mali 上取 0x303</pre>
+反汇编（包里那个 libgpuhost.so，make_reader）：
+354b4: mov  w10, #0x900      ; 非 Mali 那条（COMPOSER_OVERLAY）
+354b8: mov  w11, #0x103      ; Mali 那条（本次的改动）
+354c8: orr  w9, w9, w8       ; panvk_ 或 mali
+354dc: csel x21, x11, x10, ne ; ⇒ Mali 上取 0x103
+35548: bl   AImageReader_newWithUsage@plt  （x3 = 选中的 usage）</pre>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b88）</span></a>
-  <a href="IDuo-v0.8-b88.apk"><b>IDuo-v0.8-b88.apk</b><span>APK · 0.9-58-gDUO / 237 · 与 b72–b87 同签名</span></a>
-  <a href="IDuo-v0.8-b87.apk"><b>IDuo-v0.8-b87.apk</b><span>上一版（b87）· 0.9-57-gDUO / 236 · 同签名</span></a>
-  <a href="交接_b88.md"><b>交接_b88.md</b><span>这一版：根因、重编 GPU 宿主、验收、还没解决的</span></a>
-  <a href="交接_b87.md"><b>交接_b87.md</b><span>上一版：黑屏的判读与上游三套兜底为何够不着 x1</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 34/35 节 = 这两轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b88.patch"><b>idroid-duo-v0.9-min-b88.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b89）</span></a>
+  <a href="IDuo-v0.8-b89.apk"><b>IDuo-v0.8-b89.apk</b><span>APK · 0.9-59-gDUO / 238 · 与 b72–b88 同签名</span></a>
+  <a href="IDuo-v0.8-b88.apk"><b>IDuo-v0.8-b88.apk</b><span>上一版（b88）· 0.9-58-gDUO / 237 · 同签名</span></a>
+  <a href="交接_b89.md"><b>交接_b89.md</b><span>这一版：因果链、Mali 的普通缓冲、验收、还没解决的</span></a>
+  <a href="交接_b88.md"><b>交接_b88.md</b><span>上一版：GPU 宿主重编、ABI 与 upstream v0.9</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 35/36 节 = 这两轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b89.patch"><b>idroid-duo-v0.9-min-b89.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>
   <a href="triage.sh"><b>triage.sh</b><span>日志包自检：包里有什么、关键行在哪</span></a>

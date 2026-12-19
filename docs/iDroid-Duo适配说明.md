@@ -4474,3 +4474,61 @@ bundle 的 `wire-version-3` 与 v0.8 相同 ⇒ 协议一致。
 ★ 只改内核/app/GPU 宿主 ⇒ **不用重装固件**。
 ★ 装机后要回答：屏幕有没有画面、`display link: frame N` 有没有、`frames to the app` 有没有、
 还有没有 `two-plane` 那条拒绝。
+
+## 36. b89：显示缓冲不再要显示级的 usage，宿主把窗口的格式打出来（2026-12-19）
+
+### 36.1 本轮的日志没有新信息
+
+pkg89 与 pkg88 **逐字节相同**（gpu-host.log / ikernel.log / logcat.txt / gpu-probe.log / device.txt
+的 md5 全部一样）⇒ 是重试产物，设备上装的仍是 b88（usage 仍是 0x303）。
+b88 日志里那句双平面拒绝**一字未变**，b89 因此是在同一份证据上改的。
+
+### 36.2 ★ 因果链钉死了：550 是从我们自己的窗口来的
+
+```
+gpu-host.cpp:392      rvg_android_set_native_window(display->window());
+display_out.hpp:164   rvg_android_replace_native_window(next_window);
+```
+
+访客画的**就是我们那个 AImageReader 的窗口**：
+
+1. 宿主 `AImageReader_newWithUsage(1878, 2670, RGBA_8888, usage, 8)` → `AImageReader_getWindow` 拿窗口；
+2. 窗口交给库 → 库建 **Vulkan surface 与 swapchain**（补丁
+   `Android-the-display-s-window-can-be-replaced-while-i.patch`：「makes them anew over the new one」）；
+3. ⇒ **swapchain 图像的格式 = 平台给我们这个窗口挑的缓冲格式**；
+4. 访客的 Metal surface 纹理就是那张 swapchain 图像 ⇒ 与日志里的
+   `into a texture of format 550 1878x2670x1, … surface-image` 完全对上（连尺寸都一样）；
+5. 访客画的是线性 RGBA8（源 1878×2222、7552 B/行），往 550 那张纹理里拷 ⇒
+   `a two-plane texture's TexelPitch is not built` ⇒ **被拒** ⇒ 一帧也没上屏。
+
+平台为什么给 550：usage 带 `GPU_FRAMEBUFFER`(0x200) = 「给显示用的缓冲」⇒ 平台按面板自己的格式给
+（10bit 双平面 `RGB10A8_2P_XR10`，5 字节/像素；访客 surface 24,704 KiB ÷ 1878×2670 ≈ 5 字节/像素，对得上）。
+**两个显示级 usage 都会引出这个答案**：`COMPOSER_OVERLAY`(0x800，b88 之前) 与 `GPU_FRAMEBUFFER`(0x200，b88 用的)。
+
+### 36.3 b89 改的（只有 `gpu/host/display_out.hpp` 一处）
+
+| | b88 | b89 |
+|---|---|---|
+| usage（Mali 上） | 0x303 | **0x103**（去掉 `GPU_FRAMEBUFFER`） |
+| 平台给的缓冲 | 面板自己的 10bit 双平面（550） | **应当是线性的**（格式 1） |
+| 新日志 | — | `the display: the window: W x H, its buffers' format N` |
+
+NDK 的 usage 值逐字核对（`android/hardware_buffer.h`）：
+`CPU_READ_OFTEN=3`、`GPU_SAMPLED_IMAGE=0x100`、`GPU_FRAMEBUFFER=0x200`、`COMPOSER_OVERLAY=0x800`
+⇒ 0x303 去掉 0x200 正好是 0x103。
+新日志用 `ANativeWindow_getFormat`（NDK **没有** `ANativeWindow_getBuffersGeometry`，只有 `setBuffersGeometry`）。
+
+### 36.4 交付
+
+| 东西 | 值 |
+|---|---|
+| 版本 | 0.9-59-gDUO / 238 |
+| APK | `IDuo-v0.8-b89.apk`，26,953,950 B，md5 `2d18a5949648db3e5cdb78a2e7b96484` |
+| 补丁 | `idroid-duo-v0.9-min-b89.patch` |
+| 提交 | `60b4003`（Mali 上的普通缓冲去掉显示级 usage + 窗口格式日志） |
+| 签名 | 与 b72–b88 相同（SHA-256 `dc07d8cc…7839`）⇒ `adb install -r` 覆盖 |
+
+★ 只改内核/app/GPU 宿主 ⇒ **不用重装固件**。
+★ 装机后要回答：屏幕有没有画面、`display link: frame N` 有没有、`frames to the app` 有没有、
+还有没有 `two-plane` 那条拒绝，以及**`its buffers' format` 是 1 还是 550**。
+若仍是 550 ⇒ b90 用 `ANativeWindow_setBuffersGeometry(..., WINDOW_FORMAT_RGBA_8888)` 强行要线性。
