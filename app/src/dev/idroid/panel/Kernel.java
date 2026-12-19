@@ -31,6 +31,8 @@ final class Kernel {
     private static final String SERIAL_CHARS = "0123456789ACDEFGHJKLMNPQRTUVWXYZ";
     static volatile BootStats stats;
     private static volatile String activeMacPanelSpec;
+    /** The Duo's screen the running guest was given (the geometry the kernel publishes). */
+    private static volatile String activeDuoPanel;
     private static volatile File lastMacPanelFile;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
     private static final String AVC_DECODER = "--avc-decoder";
@@ -156,6 +158,15 @@ final class Kernel {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
             }
+        } else if (device == Device.DUO) {
+            // The Duo's screen that the host shows the guest on: the guest's layout and the
+            // space its touches live in are the ones of the screen it is given, so the
+            // geometry the kernel publishes is the one that matches the host's own screen.
+            // The guest reads it when it opens the display, so a change of it (the host's
+            // foldable folded or unfolded) wants a new boot.
+            activeDuoPanel = Device.duoPanelSpec(Device.hostDisplay(c));
+            cmd.add("--panel");
+            cmd.add(activeDuoPanel);
         } else if (device == Device.MAC) {
             int[] geom = Device.macPanelGeometry(c);
             macPanelSpec = MacDesktop.panelSpec(geom);
@@ -454,6 +465,30 @@ final class Kernel {
         BootDiagnostics.keepPrevious(c, report);
         restartPhone(c);
         return true;
+    }
+
+    /**
+     * Whether the Duo's screen the guest runs on is not the one the host shows now, and
+     * says so: the host's foldable folded or unfolded, so the guest is given the other of
+     * the Duo's two screens. The guest reads the geometry when it opens the display, so it
+     * wants a new boot; the answer is remembered, so the turn of the phone (which does not
+     * change the shape) does not start one.
+     */
+    static synchronized boolean duoPanelChanged(Context c) {
+        if (Device.current(c) != Device.DUO) return false;
+        String now = Device.duoPanelSpec(Device.hostDisplay(c));
+        if (now.equals(activeDuoPanel)) return false;
+        activeDuoPanel = now;
+        return true;
+    }
+
+    /** Restarts the guest of the device that is now, with the geometry it has now. */
+    static synchronized void restartGuest(Context c) {
+        Device d = Device.current(c);
+        if (d == Device.MAC) { restartMac(c); return; }
+        if (!hasFirmware(c)) return;
+        switchTo(c, d);
+        boot(c);
     }
 
     /** Restarts macOS with freshly resolved panel geometry when desktop settings change. */

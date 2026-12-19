@@ -676,6 +676,19 @@ public final class MainActivity extends Activity {
         }
         if (mac && macControls != null) macControls.updateHardwareKeyboard(newConfig);
         if (panel != null && !mac && !watch) panel.syncRotation();
+        // The host's foldable folded or unfolded: the guest is given the other of the Duo's
+        // two screens (the narrow one on the outer screen, the wide one on the inner), and it
+        // reads the geometry when it opens the display, so it wants a new boot. A turn of
+        // the phone does not change the shape of the screen, so it starts none.
+        if (Device.current(this) == Device.DUO && Kernel.duoPanelChanged(this)) {
+            final android.app.Activity activity = this;
+            new Thread(() -> {
+                Kernel.restartGuest(activity.getApplicationContext());
+                activity.runOnUiThread(() -> {
+                    if (!activity.isFinishing() && !activity.isDestroyed()) activity.recreate();
+                });
+            }, "restart guest for the fold").start();
+        }
     }
 
     @Override

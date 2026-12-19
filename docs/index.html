@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b102</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b103</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -33,13 +33,13 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b102</h1>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b103</h1>
 <p class="sub">这一版<b>换 GPU 基座</b>：运行时库、编译助手、访客 Metal bundle 全部换成
 <b>上游 v0.11.0</b>（今天 19:10 发布），宿主用<b>新头文件</b>重编，
 <b>内核与宿主源码都是我们的（b101）</b>。</p>
 
-<div class="ok"><b>与 b72–b101 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b102.apk</code><br>
-<b>不用重装固件</b>（b102 只换 GPU 运行时与重编宿主，内核没动）。</div>
+<div class="ok"><b>与 b72–b102 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b103.apk</code><br>
+<b>不用重装固件</b>（b103 只改内核与 App，13.4 GB 的 Duo 固件不用重下）。</div>
 
 <h2>为什么换：pkg101 把断点钉在运行时的完成路径上</h2>
 <p>b101 装机仍旧卡在苹果 logo（整场 <b>5 次 swap</b>；b99 是 411 次）。pkg101 的日志排除了我们这一侧：
@@ -88,35 +88,56 @@ Runtime-keep-declared-Shared-heap-coherence-on-Mali-driver-0x0c401000
 <p>PanVK 一并带上了：<b>我们的 App 已经有驱动选择</b>（设置 → 显示与图形 → GPU 驱动），
 若这版仍卡住，可以换 PanVK 再试一轮。</p>
 
+<h2>b103 改了什么</h2>
+<ul>
+<li><b>进入系统了</b>：b102 的换底座把「完成回执不来」那堵墙拆了——
+    <code>frames: 12 swaps in 1552 ms</code>（≈7.7 fps），每一次交换等的那个事件都 <b>it came</b>；</li>
+<li><b>触摸</b>：我们的触摸路径与上游 v0.9（能用的那条）逐行相同，<b>只差一处</b>——
+    <code>IOHIDEventOptionIsCollection</code>（那个「手是一组手指」的位）我们那一轮推广给了所有访客，
+    上游只给 macOS。<b>b103 把它改回上游的样子</b>，并在日志里说出触摸落在哪个 HID 服务上、
+    访客开了哪些服务；</li>
+<li><b>布局</b>：内核现在<b>存下访客说的显示类型（88）与合盖状态（89）</b>并写进日志；
+    App 现在<b>给访客的是宿主现在这块屏对应的那块 Duo 屏</b>——
+    宿主在外屏上给 <b>1398×2034@460</b>（外屏，窄布局），展开时给 <b>1878×2670@430</b>（内屏，宽布局），
+    宿主换了屏就让访客重开一次（访客在打开显示时就读走了几何）。</li>
+</ul>
+<p>公开依据：<b>IOMobileFramebuffer 选择子全表（iOS 26.6，在共享缓存上反汇编复核）</b>——
+88 = display type、89 = SetClamshellState、72 = 通知、74 = frame info；
+细节见 <a href="交接_b103.md">交接_b103.md</a>。</p>
+
 <h2>装机后请回答</h2>
 <ol>
-<li><b>桌面出来了吗</b>？<code>frames: N swaps in M ms</code> 的 N 是不是三位数（b101 是 5，b99 是 411）；</li>
-<li><code>gpu-host.log</code> 的 <code>the pace of …: N completions</code>：N 还动不动？
-    <code>the GPU: …</code> 那行还停不停（它是从完成回执来的）；</li>
-<li><code>the command buffer N has waited M ms and has not completed</code> 响了没有（b101 那场一次没响）；</li>
+<li><b>桌面出来了吗</b>？<code>frames: N swaps in M ms</code> 的 N（b102 是 12 / 1552 ms）；</li>
+<li><b>触摸现在动不动</b>？日志里应有
+    <code>hid: the guest opened the service N (name): usage page P, usage U</code> 与
+    <code>hid: the touches go to the service N (name), which the guest opened</code>；</li>
+<li><code>ikernel: the display: the guest says its display type is N</code>——<b>N 是几</b>？</li>
+<li><code>ikernel: the display: the guest says its clamshell state is N</code>——<b>出现过没有</b>？</li>
+<li>宿主在外屏时，内核发布的是不是 <code>1398 x 2034</code>（<code>the timing is published: …</code>）；</li>
 <li><b>如果还是卡：直接把 App 杀掉</b>（SIGTERM）——运行时会打印自己的 <code>rt-diag</code>，
     那里面有 <code>completed handlers on rt's completion thread: N run</code>，
     <b>N=0 就是运行时的完成线程根本没跑</b>（这一行能把「运行时卡住」从推断变成证据）。</li>
 </ol>
 
-<h2>离线验收（30 项全过）</h2>
-<pre>版本 0.9-72-gDUO / 251        签名与 b72–b101 相同
+<h2>离线验收</h2>
+<pre>版本 0.9-73-gDUO / 252        签名与 b72–b102 相同
 libgpuhost.so 是我们的（新头文件编译）   libreims_vgpu.so / Metal bundle 是官方 v0.11.0 的
-内核：仍是 b101 的（退役事件 16 ms 后就发）
+内核：集合位回到上游的「只给 Mac」；显示类型(88)与合盖状态(89)存下并记进日志
 宿主：完成环套圈时读继续走；Mali 的普通线性缓冲（0x103）还在；PanVK 在包里</pre>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b102）</span></a>
-  <a href="IDuo-v0.8-b102.apk"><b>IDuo-v0.8-b102.apk</b><span>APK · 0.9-72-gDUO / 251 · GPU 基座 = 上游 v0.11.0 · 与 b72–b101 同签名</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b103）</span></a>
+  <a href="IDuo-v0.8-b103.apk"><b>IDuo-v0.8-b103.apk</b><span>APK · 0.9-73-gDUO / 252 · 触摸的集合位回到上游 · 88/89 存下 · Duo 的屏幕跟着宿主 · 与 b72–b102 同签名</span></a>
   <a href="IDuo-v0.8-b101.apk"><b>IDuo-v0.8-b101.apk</b><span>上一版（退役事件提前 16 ms）· 0.9-71-gDUO / 250</span></a>
   <a href="IDuo-v0.8-b100.apk"><b>IDuo-v0.8-b100.apk</b><span>运行时日志与节拍 · 0.9-70-gDUO / 249</span></a>
   <a href="IDuo-v0.8-b99.apk"><b>IDuo-v0.8-b99.apk</b><span>桌面第一次出来的那一版 · 0.9-69-gDUO / 248</span></a>
-  <a href="交接_b102.md"><b>交接_b102.md</b><span>这一版：pkg101 的判读、为什么换基座、怎么重建</span></a>
+  <a href="交接_b103.md"><b>交接_b103.md</b><span>这一版：pkg102 的判读（进系统了）、触摸与「Duo 的布局」怎么办</span></a>
+  <a href="交接_b102.md"><b>交接_b102.md</b><span>上一版：pkg101 的判读、为什么换基座、怎么重建</span></a>
   <a href="评估_上游v0.11.0.md"><b>评估_上游v0.11.0.md</b><span>上游 v0.11.0 的评估与换底座的分层代价</span></a>
   <a href="交接_b101.md"><b>交接_b101.md</b><span>上一版：pkg100 的判读、那个环</span></a>
   <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档</span></a>
-  <a href="idroid-duo-v0.9-min-b102.patch"><b>idroid-duo-v0.9-min-b102.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="idroid-duo-v0.9-min-b103.patch"><b>idroid-duo-v0.9-min-b103.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="whoimage.py"><b>whoimage.py</b><span>离线：把访客地址定位到缓存里的镜像</span></a>
   <a href="logdis.py"><b>logdis.py</b><span>离线：把日志里的指令还原成反汇编</span></a>
   <a href="dis.py"><b>dis.py</b><span>离线：反汇编 crash-*-TEXT.bin 的任意偏移</span></a>
@@ -132,7 +153,7 @@ libgpuhost.so 是我们的（新头文件编译）   libreims_vgpu.so / Metal bu
 
 <h2>GitHub</h2>
 <div class="dl">
-  <a href="https://github.com/417517338-sketch/iDroid-Duo/releases/tag/b102"><b>Release b102</b><span>APK、补丁、交接与评估、验收脚本、签名密钥（全部资产）</span></a>
+  <a href="https://github.com/417517338-sketch/iDroid-Duo/releases/tag/b103"><b>Release b103</b><span>APK、补丁、交接与评估、验收脚本、签名密钥（全部资产）</span></a>
   <a href="https://github.com/417517338-sketch/iDroid-Duo"><b>仓库 iDroid-Duo</b><span>源码、文档、构建脚本；默认分支 backup/duo-v0.9-min，每一版留一个 duo-bNNN 快照</span></a>
   <a href="https://github.com/417517338-sketch/iDroid/tree/feature/duo-v0.9-min"><b>上游 fork iDroid</b><span>在 tiann/iDroid 上的分支 feature/duo-v0.9-min；强推前的旧状态留在 backup/duo-v0.9-min-b69</span></a>
 </div>

@@ -51,6 +51,11 @@ uint32_t g_panel_width = 0;
 uint32_t g_panel_height = 0;
 uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
+// What the guest says about itself: the display type it is (selector 88) and the state of
+// its fold (selector 89, SetClamshellState). The guest decides the layout it draws by these
+// and by its own device tree, so they are worth keeping and saying.
+uint32_t g_display_type = 0;
+uint32_t g_clamshell = 0;
 
 namespace {
 std::atomic<bool>* g_panel_on;
@@ -2516,9 +2521,12 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   head.options = kHidOptAbsolute | (active ? kOptRange | kOptTouch : 0);
   // The hand is a collection of its fingers, and the option says so: without it the
   // system uses the parent as a single contact and ignores the identities of its finger
-  // children (IOHIDFamily's IOHIDEventTypes.h). A guest that is not a Mac is an iOS,
-  // whose own digitizer says it as well.
-  hand.options = head.options | kOptDisplayIntegrated | kOptCollection;
+  // children (IOHIDFamily's IOHIDEventTypes.h). That is what a Mac needs; an iOS is
+  // given the plain hand, as upstream v0.11 does it (the collection bit is macOS's,
+  // the reason it was added for). Our own round made it for every guest, on the
+  // assumption that an iOS's own digitizer says it as well: that was never checked,
+  // and the touch of an iOS guest did not arrive. It is a Mac's bit again.
+  hand.options = head.options | kOptDisplayIntegrated | (mac ? kOptCollection : 0);
   hand.x = mac && active ? sum_x / active : f.x;
   hand.y = mac && active ? sum_y / active : f.y;
   q[0].h = head;
@@ -3006,6 +3014,14 @@ void input_from_host(const hostlink::Input& in) {
     HidService* d = in.kind == hostlink::Input::kTouch
                         ? hid_service_for(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
     if (d) {
+      // Where the touches go, said once: the service that takes them is the one the guest
+      // opened as a touch screen, and the one the window server takes for its screen.
+      static bool said_touch_target = false;
+      if (!said_touch_target) {
+        said_touch_target = true;
+        logf("hid: the touches go to the service %d (%s), which the guest opened", d->node,
+             g_nodes[d->node].name.c_str());
+      }
       if (!d->queue || !d->notify_port || in.a >= 5) return;
       auto& f = g_fingers[in.a];
       if (in.b == 0) {
@@ -3688,6 +3704,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         h->queue = reinterpret_cast<uint32_t*>(addr);
         h->queue[0] = kHidQueueSize;
+        // Which service the guest opened, and what it is: the usage page and the usage say
+        // what it does (a digitizer's touch screen is the one the touches go to, and the
+        // window server takes one of them for its screen). The guest opens the services in
+        // its own order, so this says which of them came up first.
+        logf("hid: the guest opened the service %d (%s): usage page %u, usage %u", c.node,
+             g_nodes[c.node].name.c_str(), h->usage_page, h->usage);
       }
       out.u64(reinterpret_cast<uint64_t>(h->queue));
       out.u64(kHidQueueBytes);
@@ -3945,6 +3967,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // guest's frames may be paced by one of them.
         if (selector != 0 && selector != 4 && selector != 5 && selector != 8 && selector != 12 &&
             selector != 18 && selector != 25 && selector != 28 && selector != 29 &&
+            selector != 88 && selector != 89 &&
             !said_before(0xC0600000ull | selector))
           logf("ikernel: the display: the method %u is answered with zeros", selector);
         if (selector == 0) {
@@ -3977,6 +4000,21 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           oscal[0] = 1;
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
           oscal[0] = g_panel_on->load(std::memory_order_acquire);
+        } else if (selector == 88 && !scalars.empty()) {  // the display type the guest says
+          // The guest says which display it is, right after it opens the user client and
+          // before it asks the size (the public implementation of
+          // IOMobileFramebufferUserClient::s_map_display_type writes the scalar it is given
+          // into the user client and answers 0). It is kept, and said: on a foldable the
+          // display type is what tells the guest which of the two screens it is on.
+          g_display_type = static_cast<uint32_t>(scalars[0]);
+          logf("ikernel: the display: the guest says its display type is %u", g_display_type);
+        } else if (selector == 89 && !scalars.empty()) {  // SetClamshellState
+          // The guest's own state of the fold. It is what tells the guest which layout to
+          // draw (the inner screen's wide one, the outer screen's narrow one), so it is kept
+          // and said. The host's fold state reaches the guest through the geometry that is
+          // published, not through this: the guest sets it, it does not ask for it.
+          g_clamshell = static_cast<uint32_t>(scalars[0]);
+          logf("ikernel: the display: the guest says its clamshell state is %u", g_clamshell);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;

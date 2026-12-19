@@ -176,6 +176,51 @@ enum Device {
                 Math.min(w, h), Math.max(w, h));
     }
 
+    /**
+     * The Duo's two screens: the inner one (the folding panel, 7.6") and the outer one
+     * (5.4"). The inner is 1878 x 2670 at 430 ppi (626 x 890 points at 3x), the outer
+     * 1398 x 2034 at 460 (466 x 678 points at 3x). Which of them the guest is given decides
+     * the layout it draws and the space its touches live in, so it has to be the one the
+     * host shows the guest on.
+     */
+    static final int[] DUO_INNER = {1878, 2670, 430};
+    static final int[] DUO_OUTER = {1398, 2034, 460};
+
+    /** The host's own display, the one the guest's picture is drawn into. */
+    static android.view.Display hostDisplay(Context c) {
+        android.hardware.display.DisplayManager dm = c.getSystemService(android.hardware.display.DisplayManager.class);
+        return dm == null ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+    }
+
+    /**
+     * The Duo's screen that matches the host's own. The picture is scaled into the host's
+     * window, and the two Duo screens have shapes apart, so the shape of the host's screen
+     * says which one to publish: a host on its outer screen wants the guest's outer screen
+     * (the narrow layout), a host unfolded wants the inner one (the wide layout). The shape
+     * is the long side over the short one, which a turn of the phone does not change.
+     */
+    static int[] duoPanel(android.view.Display d) {
+        int w = 0, h = 0;
+        if (d != null) {
+            android.view.Display.Mode mode = d.getMode();
+            if (mode != null) {
+                w = mode.getPhysicalWidth();
+                h = mode.getPhysicalHeight();
+            }
+        }
+        if (w <= 0 || h <= 0) return DUO_INNER.clone();
+        final float host = (float) Math.max(w, h) / Math.min(w, h);
+        final float inner = (float) DUO_INNER[1] / DUO_INNER[0];
+        final float outer = (float) DUO_OUTER[1] / DUO_OUTER[0];
+        return Math.abs(host - inner) <= Math.abs(host - outer) ? DUO_INNER.clone() : DUO_OUTER.clone();
+    }
+
+    /** The Duo's screen as the kernel is told of it: WxH@PPI. */
+    static String duoPanelSpec(android.view.Display d) {
+        int[] p = duoPanel(d);
+        return p[0] + "x" + p[1] + "@" + p[2];
+    }
+
     /** Target display metrics {widthPixels, heightPixels, densityDpi} for macOS. */
     @SuppressWarnings("deprecation")
     static int[] macTargetDisplayMetrics(Context c) {
