@@ -241,29 +241,26 @@ class DisplayOut {
     return mali;
   }
 
-  // What the platform gave us: the buffer a frame is in, its format, its use, its row
-  // and how many planes it has. The runtime that draws the guest's picture into it must
-  // copy into it, and a buffer that is not a plain one (a vendor's tiled or two-plane
-  // layout) is refused by that copy: the screen stays black. Said once, and again when
-  // it changes.
+  // What the platform gave us: the buffer a frame is in, its format, its use and its
+  // row's stride. The runtime that draws the guest's picture into it must copy into it,
+  // and a buffer that is not a plain one (a vendor's tiled or two-plane layout) is
+  // refused by that copy: the screen stays black. Said once, and again when it changes.
+  // (The number of planes is not in the description: the platform's answer to a query
+  // for them is a lock of the buffer, which a frame in flight cannot take.)
   void describe(AHardwareBuffer* buffer) {
     AHardwareBuffer_Desc d = {};
-    if (AHardwareBuffer_describe(buffer, &d) != AMEDIA_OK) return;
-    const uint32_t stride = d.planes && d.planeCount ? d.planes[0].rowStrideInBytes : 0;
-    const uint32_t layers = d.planes && d.planeCount ? d.planes[0].layerCount : 0;
+    AHardwareBuffer_describe(buffer, &d);
     if (d.format == described_format_ && d.usage == described_usage_ && d.width == described_width_ &&
-        d.height == described_height_ && stride == described_stride_ && layers == described_layers_ &&
-        d.planeCount == described_planes_)
+        d.height == described_height_ && d.stride == described_stride_ && d.layers == described_layers_)
       return;
     described_format_ = d.format;
     described_usage_ = d.usage;
     described_width_ = d.width;
     described_height_ = d.height;
-    described_stride_ = stride;
-    described_layers_ = layers;
-    described_planes_ = d.planeCount;
-    say_("the display: a buffer of %u x %u, format %u, usage %#x, %u bytes a row, %u plane(s) of %u",
-         d.width, d.height, d.format, d.usage, stride, d.planeCount, layers);
+    described_stride_ = d.stride;
+    described_layers_ = d.layers;
+    say_("the display: a buffer of %u x %u, format %u, usage %#llx, a row of %u pixels, %u layer(s)",
+         d.width, d.height, d.format, (unsigned long long)d.usage, d.stride, d.layers);
   }
 
   // What the display did in the last second: the frames that got to the app, and where
@@ -537,7 +534,8 @@ class DisplayOut {
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
   uint32_t dropped_no_link_ = 0, dropped_no_layer_ = 0, dropped_hidden_ = 0, dropped_no_buffer_ = 0;
   uint32_t dropped_no_id_ = 0, dropped_send_ = 0, dropped_no_image_ = 0;
-  int32_t described_format_ = -1;
-  uint32_t described_usage_ = 0, described_width_ = 0, described_height_ = 0;
-  uint32_t described_stride_ = 0, described_layers_ = 0, described_planes_ = 0;
+  uint32_t described_format_ = 0xFFFFFFFFu;
+  uint64_t described_usage_ = 0;
+  uint32_t described_width_ = 0, described_height_ = 0;
+  uint32_t described_stride_ = 0, described_layers_ = 0;
 };
