@@ -161,12 +161,18 @@ final class GuestFiles {
      * deep framebuffer, RGB10A8_2P_XR10 with its alpha in a plane of its own, whose pipelines
      * read that plane in place, which a GPU without VK_EXT_attachment_feedback_loop_layout
      * cannot (backboardd aborts), and whose 10-bit words the display shows as 8-bit ones.
-     * A file there with the key is left as it is.
+     *
+     * The file `fwprep` writes is a binary plist (one key, this one), so its value cannot be
+     * read here: what is in it is said in the log instead, with the user's own global
+     * preferences, which is where Core Animation looks first.
      */
     private static void shallowFramebuffer(File root) {
         File f = new File(root, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist");
+        File own = new File(root, "private/var/mobile/Library/Preferences/.GlobalPreferences.plist");
         String key = "CAEnableDeepFramebuffer";
         try {
+            say_plist(f, "the managed preference");
+            say_plist(own, "the user's own global preferences");
             if (f.exists() && new String(readAll(f), java.nio.charset.StandardCharsets.ISO_8859_1).contains(key)) return;
             if (!f.getParentFile().isDirectory() && !f.getParentFile().mkdirs()) throw new IOException("no " + f.getParent());
             String plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -178,8 +184,32 @@ final class GuestFiles {
             }
             fresh.setReadable(true, false);
             if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
+            Log.i(TAG, "the framebuffer's depth: wrote " + key + " false");
         } catch (IOException e) {
             Log.w(TAG, "cannot set the framebuffer's depth", e);
+        }
+    }
+
+    /**
+     * What a preferences file holds, for the log: whether it is there, whether it is a binary
+     * plist (the one `fwprep` writes) or a text one, and whether it carries the key. A binary
+     * plist's values are not in the text, so its value is not said here.
+     */
+    private static void say_plist(File f, String what) {
+        try {
+            if (!f.exists()) {
+                Log.i(TAG, "the framebuffer's depth: " + what + ": there is no " + f.getPath());
+                return;
+            }
+            byte[] raw = readAll(f);
+            String text = new String(raw, java.nio.charset.StandardCharsets.ISO_8859_1);
+            boolean binary = text.startsWith("bplist");
+            Log.i(TAG, "the framebuffer's depth: " + what + ": " + raw.length + " bytes, "
+                    + (binary ? "a binary plist" : "a text plist")
+                    + (text.contains("CAEnableDeepFramebuffer") ? ", it has the key" : ", no key")
+                    + (binary ? "" : (text.contains("<true/>") ? ", and a true in it" : "")));
+        } catch (IOException e) {
+            Log.w(TAG, "the framebuffer's depth: cannot read " + f.getPath(), e);
         }
     }
 
