@@ -4332,3 +4332,110 @@ the word there now: 52938808 (expect 52938808)
 1. **屏幕还有没有画面？**
 2. logcat 里有没有 `display link: frame N: W x H`？
 3. chronod 还 abort 吗？
+## 34. b87 的判读：根因是「显示缓冲是双平面」，chronod 与此无关（2026-12-19）
+
+### 34.1 b87 的三条事实
+
+- 两处改动都生效：`ikernel: CA's budget for a synchronous request: five seconds become forty (at 0x1843a3928)`、
+  `ikernel: the cache's QuartzCore is not the one known: its renderer is left as it is`。
+- **还是黑屏**：logcat 里 `display link: frame N` **0 行**（b87 加了逐帧日志）；gpu-host.log 里 `frames to the app` **0 行**；
+  末行仍是 `the display: the app has no surface`。
+- **chronod 还是 abort**，pc 一模一样（0x187e07b44）。
+
+### 34.2 chronod 的假设被证伪
+
+b87 把 CA 的五秒预算改成四十秒，chronod 照旧 abort ⇒ **「chronod 的 abort 是那个五秒预算」是错的**。
+那处补丁本身无害（上游对手机缓存也是这么做的），但它不是答案。
+
+### 34.3 帧为什么没到屏幕上（链条闭合）
+
+b86 与 b87 的 gpu-host.log 里这一行**逐字相同**：
+
+```
+copyFromBuffer:...:toTexture:...: metal2vulkan-runtime refused it (a two-plane texture's TexelPitch is not built;
+Unsupported(TwoPlaneUse { cause: TexelPitch }))
+a buffer to texture copy of 1878x2222x1 texels from a buffer at offset 0, 7552 bytes a row, 16780544 bytes an image
+into a texture of format 550 1878x2670x1, 1 levels, array length 1, 1 samples, type 2, usage 0x5, storage 2, surface-image
+```
+
+- 源 = 访客画出来的图（1878×2222，7552 B/行）。
+- 目标 = **一个双平面**纹理，1878×2670 = **app 的显示缓冲**（GPU 宿主用 `AImageReader_newWithUsage` 建的，
+  `gpu/host/display_out.hpp`）。
+- **format 550 = `RGB10A8_2P_XR10`** —— 上游自己的补丁里写明（`gpu/patches/reims-vgpu/rt-YCBCR8_420_2P-500-over-a-surface-s-two-planes.patch`）：
+  «`RGB10A8_2P_XR10` (550), a format with a second plane of its own … is rt's texture over both planes»。
+  也就是 **10bit 双平面**。
+- 宿主要缓冲时 usage 带了 `AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY`（0x800）；这块联发科平台对它回的是厂商布局（双平面）的缓冲。
+- metal2vulkan 往这种目标纹理拷贝要建 TexelPitch，没建成 ⇒ 拒绝 ⇒ 显示缓冲从没被填过 ⇒ 黑屏。
+
+⇒ **不是「Mali 不支持」**：上游明确支持 Mali，并把 MT6995/Mali-G2 Ultra NX MC12（v1.r56p0，Android 17）列为测试通过
+（`gpu/README.md`）；这台设备上 GPU 那一层是通的（16676 次调用、2 个 render pass、4 次 draw、GPU 实跑 9.2 ms、递交到完成 p50 0 ms）。
+
+### 34.4 上游的三套兜底/注入，为什么全都够不着 x1
+
+| 机制 | 在哪 | 为什么够不着 x1 |
+|---|---|---|
+| **兜底 A：缓冲布局** | `gpu/host/display_out.hpp` 的 `panvk_` 分支（驱动是 `libvulkan_panfrost.so` 时不要 `COMPOSER_OVERLAY`） | 它挂在 **PanVK** 上；我们走的是**设备自己的驱动**（native Mali + metal2vulkan），`panvk_` 为 false |
+| **兜底 B：CPU 合成** | 内核 `apply_cache_words(host, "idroid-cpu" / "idroid-cpu-apps" / "idroid-restore")`；CPU 呈现要求 `plane_count == 0` | 那三个文件由 fwprep 备，而 `saveCPUOverlay` **只认手机的 UUID（2031cc2c…）与 iPad 的（a9b5c49d…）** ⇒ **x1 没有** |
+| **注入：fwprep 往缓存打补丁** | `tools/fwprep/cache.go` 的 `codePatches` | **全是按地址的**（`addr:` + `sum:`）；x1 是新格式 `dyld_v1arm64ex1`，代码里写死 `activePatches = nil` ⇒ **一条都没打** |
+| **GPU 补丁系列** | `gpu/patches/metal2vulkan/series`（40 条）+ mesa | 打在**翻译层**（特性/pass/blend/子pass/gralloc modifier 查询），与「显示缓冲要哪种布局」不是同一层 |
+
+⇒ x1 需要的是 b87 已经示范过的那件事：**把上游「按地址」的补丁改成「按内容/形状找」**。
+
+### 34.5 ★ 零重建就能换缓冲：官方二进制里那个环境变量
+
+反汇编官方 APK 里的 `libgpuhost.so`（Dec 14 官方 release 编的那份）：
+
+```
+31cfc: ldrb w9, [x0, #0x30]        ; panvk_ 标志
+31d08: mov  w8, #0x900             ; GPU_SAMPLED_IMAGE|COMPOSER_OVERLAY（系统驱动那条）
+31d18: mov  w9, #0x303             ; GPU_FRAMEBUFFER|GPU_SAMPLED_IMAGE|CPU_READ_OFTEN（PanVK 那条，线性零拷贝）
+31d20: csel x3, x9, x8, ne         ; panvk_ 非零 → 0x303，否则 0x900
+31d30: bl   AImageReader_newWithUsage@plt
+```
+
+而那个标志只来自一处：
+
+```
+3143c: adrp x0, 0x7000 ; 31440: add x0, x0, #0x240   ; "IDROID_VULKAN_DRIVER_NAME"
+31444: bl   getenv@plt
+3144c: adrp x1, 0x6000 ; 31450: add x1, x1, #0xd36   ; "libvulkan_panfrost.so"
+31454: bl   strcmp@plt ; 31470: strb w8, [x19, #0x30]
+```
+
+⇒ **官方二进制里这个环境变量只被读一次，只决定显示缓冲的用法**（以及随之而来的 fence 处理）。
+⇒ **用系统驱动 + 把这个变量设成 `libvulkan_panfrost.so`，显示缓冲就换成线性零拷贝那份 ⇒ 绕开双平面 ⇒ 零重编、零 ABI 风险。**
+
+app 侧有一个现成的口子：`files/<设备子目录>/gpu-host.args`（一行一个参数，代替 `-v`），内核/宿主都吃 `--env NAME=VALUE`。
+Duo 的子目录是 `duo`，app 是 debuggable 的 ⇒ `run-as` 即可：
+
+```bash
+adb shell "run-as dev.idroid.panel sh -c 'echo --env > files/duo/gpu-host.args; \
+  echo IDROID_VULKAN_DRIVER_NAME=libvulkan_panfrost.so >> files/duo/gpu-host.args'"
+```
+
+然后重启访客（不用重装固件、也不用重装 APK）。
+
+### 34.6 ABI 结论：官方的 GPU 库比我们的树旧 ⇒ host 重编对不上
+
+试着重编 `libgpuhost.so`（用 reims-vgpu 钉住的 commit `abc5591f` + 它自己的 37 条补丁，头文件齐了）⇒ **链接失败**：
+
+```
+undefined symbol: rvg_graphics_device_heap_texture_size
+>>> referenced by gpu-host.cpp:1614
+```
+
+那个符号来自 iDroid 自己的补丁 `reims-vgpu-c: answer HEAP_TEXTURE_SIZE_AND_ALIGN directly off ring 0`，
+**官方 APK 里的 `libreims_vgpu.so` 没有导出它** ⇒ 官方 release 的 GPU 库比我们的树（upstream v0.9 + 全部补丁）**旧**。
+
+⇒ 想正当地重编 host，得连 `libreims_vgpu.so` 一起重编（要 metal2vulkan 的工作副本 + Rust 工具链），
+或者找到与官方 release 对得上的那个上游提交。**这正是「官方预编译件进不了 APK」这句话的真正含义：
+它不是缺一份 C++ 源码，是 ABI 本身就对不上。**
+
+### 34.7 下一步
+
+1. **先跑 34.5 那个零重编的试验**（一条命令）。若帧到了，根因即坐实，下一步是把它做成默认（app 侧按 GPU 厂商给 `--env`，
+   或者等 host 能重编时把 `mali_gpu()` 那段搬进去）。
+2. 34.6 的 ABI 问题要解决（重编 Rust 库，或对齐到官方 release 的那个提交）。
+3. **访客图 2222 行 vs 面板 2670 行**的来源仍未定性（这与双平面无关：源缓冲是 1878×2222 的线性 RGBA8，
+   访客自己只画了 2222 行）。
+4. chronod 的 abort 真因仍未知。
