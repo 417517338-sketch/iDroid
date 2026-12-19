@@ -4952,3 +4952,62 @@ panel_width=1878   panel_height=2670   panel_ppi=430
 
 ★ 装 Duo 固件前：**先备份**（b95 的入口）⇒ 再**「删除系统」**把手机的系统删掉腾空间
 （Duo 要另下 13.4 GB、安装约需 60 GB）。
+
+## 44. b97：窗口是对的，访客一直就是 Duo；备份固件不闪退（2026-12-19）
+
+### 44.1 ★ 结论：不是「容器窗口」的问题
+
+用户报告「从 app 内入口装上 Duo 固件后，画面与之前一样」。日志证明：
+
+1. **访客从 pkg93（14:15）起就在 Duo 的家目录里跑**——每个包的 ikernel.log 都有
+   `ikernel: panel link on /data/user/0/dev.idroid.panel/files/duo/panel.sock`；
+2. **显示时序就是 Duo 内屏**——`the timing is published: 1878 x 2670 at 120 Hz`、
+   `its mode: … Active=1878 / 2670, SyncRate=7864320`、帧缓冲 `1878x2670`；
+3. **16:00 那次「装固件」是重装**——pkg93/94/95 的 fwprep.log 完全相同（`system took 55.455s`）
+   ⇒ 第一次安装在 13:5x；pkg96 的 fwprep.log 不同（`system took 59.244s`）⇒ 16:00:07 是第二次。
+
+⇒ 「画面与之前一样」是必然的：访客本来就是 Duo，重装固件不改变画面。
+
+### 44.2 ★ 纠正 b96 的错误结论
+
+b96 判「当前跑的是 iPhone14,7 的固件」，依据是 device.txt 清单里有 `root/`、没有 `duo/`。
+**错**：`LogShare.listing()` 的标题写死为 `"files/:"`（`LogShare.java:130`），
+列的其实是 **files/duo/**（里面有 duo 自己的 fwprep-job.log、panel.sock）。
+b97 已修：标题写真实路径，device.txt 头部加「访客是谁」。
+
+### 44.3 官方 Duo 屏幕数据（Apple 官方规格页）
+
+| | 内屏 | 外屏 |
+|---|---|---|
+| 尺寸 | 7.6 英寸 | 5.4 英寸 |
+| 分辨率 | **1878 × 2670** | 1398 × 2034 |
+| 像素密度 | **430 ppi** | 460 ppi |
+| 刷新率 | ProMotion ≤ **120 Hz** | 同左 |
+| 其他 | P3 广色域、HDR、动态岛、常亮 | 同左 |
+
+圆角在标准矩形内（官方原文）⇒ 不用切圆角。芯片 A20 Pro（6 核 CPU / 7 核 GPU）。
+规格页 https://apple.com/hk/iphone-duo/specs/ ，支持页 https://support.apple.com/en-euro/148588
+
+⇒ **窗口 = 官方内屏，1:1，无拉伸无裁切**；@3x ⇒ 逻辑 626×890 pt
+⇒ iOS 展开态用宽屏布局（两列小组件、全宽小组件、大 Dock）⇒ 截图那种布局**就是 Duo's**。
+
+### 44.4 b97 改的（只改 app）
+
+1. **「备份固件」点「使用该文件夹」闪退**（根因：MIUI DocumentsUI 的 tree id 指向的不是目录
+   ⇒ `DocumentsContract.createDocument` 抛 `IllegalArgumentException: Parent document isn't a directory`；
+   而 `copyFirmware` 只 catch `IOException` ⇒ 闪退）。
+   修法：`FirmwareBackup.dirOf()` 先查 MIME，tree 不是目录就取**父目录**；
+   `children()` 用真实父目录 id；`copyFirmware` 的 catch 改成 **`catch (Throwable)`** ⇒ **绝不闪退**。
+2. **日志自证**：device.txt 加 `- Guest: iPhone Duo (iPhone19,4), home files/duo/, firmware installed`；
+   清单标题改成真实家目录。
+
+### 44.5 交付
+
+| 东西 | 值 |
+|---|---|
+| 版本 | 0.9-67-gDUO / 246 |
+| APK | `IDuo-v0.8-b97.apk` |
+| 补丁 | `idroid-duo-v0.9-min-b97.patch` |
+| 签名 | 与 b72–b96 相同（SHA-256 `dc07d8cc…7839`）⇒ `adb install -r` 覆盖 |
+
+★ 只改 app ⇒ **不用重装固件**。
