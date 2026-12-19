@@ -66,6 +66,8 @@ public final class SettingsActivity extends Activity {
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private AlertDialog crashes;
     private static final int REQUEST_LAN = 37;
+    private static final int REQUEST_BACKUP = 38;
+    private static final int REQUEST_RESTORE = 39;
     private static final String LAN = android.Manifest.permission.ACCESS_LOCAL_NETWORK;
     private TextView lanDetail;
     private DisplayManager displayManager;
@@ -140,8 +142,53 @@ public final class SettingsActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == REQUEST_BACKUP || request == REQUEST_RESTORE) {
+            if (result != RESULT_OK || data == null || data.getData() == null) return;
+            copyFirmware(request == REQUEST_BACKUP, data.getData());
+            return;
+        }
         InstallActivity.picked(this, request, result, data);
         AndroidFolder.picked(this, request, result, data);
+    }
+
+    /**
+     * The firmware the app has, copied to a directory the user picks, or back from one: the app's
+     * own files go when it is uninstalled, and the firmware is gigabytes from Apple's servers.
+     */
+    private void copyFirmware(boolean backup, android.net.Uri tree) {
+        final Device d = Device.current(this);
+        new Thread(() -> {
+            String say;
+            try {
+                if (backup) {
+                    java.util.List<java.io.File> files = FirmwareBackup.have(this);
+                    FirmwareBackup.backup(this, d, tree);
+                    say = getString(R.string.settings_firmware_backup_done,
+                            android.text.format.Formatter.formatFileSize(this, FirmwareBackup.bytes(files)));
+                } else {
+                    int n = FirmwareBackup.restore(this, d, tree);
+                    say = getString(R.string.settings_firmware_restore_done, n);
+                }
+            } catch (java.io.IOException e) {
+                android.util.Log.w("iDroid", "the firmware's copy failed", e);
+                say = getString(R.string.settings_firmware_backup_failed, String.valueOf(e.getMessage()));
+            }
+            final String said = say;
+            runOnUiThread(() -> android.widget.Toast.makeText(this, said, android.widget.Toast.LENGTH_LONG).show());
+        }, "firmware-copy").start();
+    }
+
+    /** The storage's own picker: the directory the firmware is copied to, or from. */
+    private void pickDirectory(int request) {
+        android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        try {
+            startActivityForResult(i, request);
+        } catch (android.content.ActivityNotFoundException e) {
+            android.widget.Toast.makeText(this, R.string.settings_firmware_no_picker,
+                    android.widget.Toast.LENGTH_LONG).show();
+        }
     }
 
     @Override
@@ -286,7 +333,8 @@ public final class SettingsActivity extends Activity {
         Device current = Device.current(this);
         for (Device d : Device.listed()) {
             boolean now = d == current;
-            String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
+            String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "")
+                    + (d.installed(this) ? " · " + getString(R.string.settings_firmware_installed_short) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
         if (current == Device.MAC) {
@@ -300,6 +348,10 @@ public final class SettingsActivity extends Activity {
         if (installed)
             row(g, getString(R.string.settings_delete_system), getString(R.string.settings_delete_system_detail),
                     v -> deleteSystem());
+        row(g, getString(R.string.settings_firmware_backup), getString(R.string.settings_firmware_backup_detail),
+                v -> pickDirectory(REQUEST_BACKUP));
+        row(g, getString(R.string.settings_firmware_restore), getString(R.string.settings_firmware_restore_detail),
+                v -> pickDirectory(REQUEST_RESTORE));
         if (!deleting && Kernel.trash(this).exists())
             finishDeleting(null);  // what a deletion the app was ended in left
         if (current.ios()) {

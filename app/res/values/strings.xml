@@ -335,4 +335,13 @@
     <string name="running_channel">System running</string>
     <string name="running_title">iOS is running</string>
     <string name="running_text">Kept running in the background, so its notifications and timers go on.</string>
+    <string name="settings_firmware_backup">Back up the firmware</string>
+    <string name="settings_firmware_backup_detail">Copy the firmware the app has downloaded to a directory you choose, so that an uninstall does not lose it.</string>
+    <string name="settings_firmware_restore">Restore the firmware</string>
+    <string name="settings_firmware_restore_detail">Copy a backup back into the app, and install the firmware without a download.</string>
+    <string name="settings_firmware_backup_done">The firmware is backed up (%1$s).</string>
+    <string name="settings_firmware_restore_done">%1$d files are back: the firmware can be installed without a download.</string>
+    <string name="settings_firmware_backup_failed">The firmware could not be copied: %1$s</string>
+    <string name="settings_firmware_no_picker">This device has no directory picker.</string>
+    <string name="settings_firmware_installed_short">the firmware is installed</string>
 </resources>
