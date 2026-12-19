@@ -74,4 +74,59 @@ inline long find(const uint8_t* code, size_t bytes) {
   return -1;
 }
 
+// The Mach-O of an image: its header and its load commands, in the memory of the image.
+// The code of an image is in the sections of the segments that may be run; the name of
+// such a section is its own ("__text" and the like), not the segment's ("__TEXT").
+inline uint32_t macho_ncmds(const uint8_t* header) {
+  uint32_t v;
+  memcpy(&v, header + 16, sizeof v);
+  return v;
+}
+inline uint32_t macho_sizeofcmds(const uint8_t* header) {
+  uint32_t v;
+  memcpy(&v, header + 20, sizeof v);
+  return v;
+}
+inline bool is_macho64(const uint8_t* header, size_t bytes) {
+  if (!header || bytes < 32) return false;
+  uint32_t magic;
+  memcpy(&magic, header, sizeof magic);
+  return magic == 0xFEEDFACFu;
+}
+
+// The sections of the segments of an image that may be run, with the address of their
+// bytes and their size. The header is the image's, of `bytes` bytes (the header and the
+// load commands are one piece of memory).
+template <typename F>
+inline void walk_code_sections(const uint8_t* header, size_t bytes, F&& on_section) {
+  if (!is_macho64(header, bytes)) return;
+  uint32_t ncmds = macho_ncmds(header);
+  uint32_t sizeofcmds = macho_sizeofcmds(header);
+  if (sizeofcmds > bytes - 32) sizeofcmds = static_cast<uint32_t>(bytes - 32);
+  const uint8_t* cmds = header + 32;
+  for (uint32_t at = 0, k = 0; k < ncmds && at + 8 <= sizeofcmds; ++k) {
+    uint32_t cmd, len;
+    memcpy(&cmd, cmds + at, sizeof cmd);
+    memcpy(&len, cmds + at + 4, sizeof len);
+    if (len < 8 || len > sizeofcmds - at) break;
+    if (cmd == 0x19 && len >= 72) {  // LC_SEGMENT_64
+      uint32_t initprot, nsects;
+      memcpy(&initprot, cmds + at + 60, sizeof initprot);
+      memcpy(&nsects, cmds + at + 64, sizeof nsects);
+      if (initprot & 4) {  // VM_PROT_EXECUTE
+        for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= len; ++s) {
+          const uint8_t* sect = cmds + at + 72 + s * 80;
+          uint64_t addr, size;
+          memcpy(&addr, sect + 32, sizeof addr);
+          memcpy(&size, sect + 40, sizeof size);
+          char name[17] = {0};
+          memcpy(name, sect, 16);
+          on_section(addr, size, name);
+        }
+      }
+    }
+    at += len;
+  }
+}
+
 }  // namespace idroid::secure_indicator

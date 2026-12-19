@@ -723,42 +723,43 @@ void patch_secure_indicator_names() {
   if (images[1] > 20000) return;
 
   std::vector<std::pair<uint64_t, uint32_t>> patches;
+  bool found_image = false;
+  size_t sections = 0;
   for (uint32_t idx = 0; idx < images[1]; ++idx) {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
     const char* name = reinterpret_cast<const char*>(base + info.path_offset);
-    if (strcmp(name, "/System/Library/Frameworks/QuartzCore.framework/QuartzCore") != 0) continue;
+    // The path of the cache's image is the framework's, without its "Versions/A".
+    if (!strstr(name, "QuartzCore.framework/QuartzCore")) continue;
+    found_image = true;
 
-    uint32_t mh[8];
-    memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
-    if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) continue;
-    const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
-    for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
-      uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
-      if (len < 8 || len > mh[5] - at) break;
-      if (cmd == 0x19 && len >= 72) {  // LC_SEGMENT_64
-        uint32_t nsects = rd<uint32_t>(cmds + at + 64);
-        for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= len; ++s) {
-          const uint8_t* sect = cmds + at + 72 + s * 80;
-          if (memcmp(sect, "__TEXT", 7) != 0) continue;
-          uint64_t saddr = rd<uint64_t>(sect + 32);
-          uint64_t ssize = rd<uint64_t>(sect + 40);
-          if (ssize < 32 || !vm::range_in_guest(saddr, ssize)) continue;
+    // The code of the image is in the sections of the segments that may be run.
+    // The names of those sections are their own ("__text" and the like), not the
+    // segment's ("__TEXT"): the walk in kernel/secure_indicator.h knows that, and
+    // tests/host/secureindicatortest.cpp runs the same code over an image of the
+    // same shape.
+    const uint8_t* header = reinterpret_cast<const uint8_t*>(info.address);
+    if (!secure_indicator::is_macho64(header, 32)) continue;
+    uint32_t sizeofcmds = secure_indicator::macho_sizeofcmds(header);
+    if (sizeofcmds > (1u << 20)) continue;
+    secure_indicator::walk_code_sections(header, 32 + sizeofcmds,
+        [&](uint64_t saddr, uint64_t ssize, const char* sectname) {
+          (void)sectname;
+          if (ssize < 32 || !vm::range_in_guest(saddr, ssize)) return;
+          ++sections;
           long off = secure_indicator::find(reinterpret_cast<const uint8_t*>(saddr), ssize);
-          if (off < 0) continue;
+          if (off < 0) return;
           uint64_t site = saddr + off;
           for (int i = 0; i < 3; ++i)
             patches.emplace_back(site + i * 4, secure_indicator::kPatched[i]);
           logf("ikernel: the names of the secure indicators: CA's own list is asked too (at %#llx)",
                (unsigned long long)site);
-        }
-      }
-      at += len;
-    }
+        });
   }
   if (patches.empty()) {
     logf("ikernel: CA's check of the names of the secure indicators is not the one known: "
-         "the table of the platform decides alone");
+         "the table of the platform decides alone (QuartzCore %s, %zu sections of code)",
+         found_image ? "found" : "not in the cache", sections);
     return;
   }
   patch_pages_words(patches);
