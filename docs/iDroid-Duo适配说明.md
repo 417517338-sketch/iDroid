@@ -4439,3 +4439,38 @@ undefined symbol: rvg_graphics_device_heap_texture_size
 3. **访客图 2222 行 vs 面板 2670 行**的来源仍未定性（这与双平面无关：源缓冲是 1878×2222 的线性 RGBA8，
    访客自己只画了 2222 行）。
 4. chronod 的 abort 真因仍未知。
+## 35. b88：GPU 宿主自己重编，Mali 上要线性的显示缓冲（2026-12-19）
+
+### 35.1 为什么必须重编宿主
+
+显示缓冲是 GPU 宿主建的（`AImageReader_newWithUsage`，`gpu/host/display_out.hpp`），
+usage 里有 `COMPOSER_OVERLAY` ⇒ 这块联发科平台回一个厂商布局（双平面）的缓冲 ⇒
+metal2vulkan 的拷贝被拒（`a two-plane texture's TexelPitch is not built`）⇒ 帧一帧也没到屏幕。
+⇒ 只有宿主能改这个决定。
+
+### 35.2 b88 改的
+
+- `panvk_ || mali` ⇒ usage 0x303（`GPU_FRAMEBUFFER|GPU_SAMPLED_IMAGE|CPU_READ_OFTEN`，上游在 Mali 上验证过的那份）。
+- 宿主说出平台对 GPU 的叫法与设备信息里的 Vulkan deviceName ⇒ 识别错了也看得见。
+- 每个丢弃分支一个计数器；缓冲的 format/usage/行距也打出来。
+- `scripts/build-apk.sh` 允许宿主单独进包；`merge-pkg.py`/`merge-duo-apk.sh` 认它是我们自己的。
+
+### 35.3 官方 GPU 库换成 upstream v0.9 的（ABI）
+
+官方 release 的库是 **v0.8** 的，而 v0.8 **没有那套补丁系列** ⇒ 缺 `rvg_graphics_device_heap_texture_size` ⇒ 链接不过。
+upstream **v0.9** 的库与我们的树**同 pin 同系列**（已逐字比对）⇒ ABI 匹配 ⇒ 官方基座换成 v0.9 的 APK，宿主用我们的。
+bundle 的 `wire-version-3` 与 v0.8 相同 ⇒ 协议一致。
+
+### 35.4 交付
+
+| 东西 | 值 |
+|---|---|
+| 版本 | 0.9-58-gDUO / 237 |
+| APK | `IDuo-v0.8-b88.apk`，26,953,950 B，md5 `164bc0b97a76c405a013696f300bed7c` |
+| 补丁 | `idroid-duo-v0.9-min-b88.patch` |
+| 提交 | `4ebcf9e`（宿主可单独进包）、`f5a32c2`（Mali 缓冲与 GPU 名字）、`73a0a78`（文档） |
+| 签名 | 与 b72–b87 相同（SHA-256 `dc07d8cc…7839`）⇒ `adb install -r` 覆盖 |
+
+★ 只改内核/app/GPU 宿主 ⇒ **不用重装固件**。
+★ 装机后要回答：屏幕有没有画面、`display link: frame N` 有没有、`frames to the app` 有没有、
+还有没有 `two-plane` 那条拒绝。
