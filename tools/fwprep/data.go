@@ -17,6 +17,23 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
+// shallowFramebuffers makes the preferences that ask Core Animation for an 8-bit framebuffer,
+// in the two places the guest looks: the managed preferences of the user (what a configuration
+// profile leaves) and the user's own global preferences, which is where Core Animation looks
+// first. Both files are read and their other keys are kept.
+func shallowFramebuffers(root string) error {
+	v := filepath.Join(root, "private/var")
+	for _, p := range []string{
+		filepath.Join(v, "Managed Preferences/mobile/.GlobalPreferences.plist"),
+		filepath.Join(v, "mobile/Library/Preferences/.GlobalPreferences.plist"),
+	} {
+		if err := shallowFramebuffer(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // shallowFramebuffer makes the preferences file at `path` ask for an 8-bit framebuffer: the
 // keys CAEnableDeepFramebuffer and CADeviceUseCIF10 are false. The file is read first (it is
 // a binary plist, the one the firmware's own tools write), its other keys are kept, and what
@@ -150,18 +167,8 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	// without VK_EXT_attachment_feedback_loop_layout cannot, and the display shows its 10-bit
 	// words as 8-bit ones. Also written by the app at every boot (GuestFiles.java), for a
 	// Data volume made before.
-	//
-	// It is written in two places: the managed preferences of the user (what a configuration
-	// profile leaves) and the user's own global preferences, which is where Core Animation
-	// looks first. A file that is there is read and its other keys are kept; what it said
-	// about the two keys is said in the log.
-	for _, p := range []string{
-		filepath.Join(managed, ".GlobalPreferences.plist"),
-		filepath.Join(v, "mobile/Library/Preferences/.GlobalPreferences.plist"),
-	} {
-		if err := shallowFramebuffer(p); err != nil {
-			return err
-		}
+	if err := shallowFramebuffers(root); err != nil {
+		return err
 	}
 	if err := stageSystemApps(root); err != nil {
 		return err

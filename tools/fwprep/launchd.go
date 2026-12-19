@@ -743,6 +743,13 @@ func jobCmd(args []string) error {
 	if err := refreshSoftPacga(*root, pacgaByCore); err != nil {
 		return err
 	}
+	// The 8-bit framebuffer's preference, which the data job writes when the firmware is
+	// installed: Core Animation reads the user's own global preferences first, and the key
+	// has to be there (this keeps it, for a root made before, and for a guest that wrote it
+	// back).
+	if err := shallowFramebuffers(*root); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot set the framebuffer's depth: %v\n", err)
+	}
 	if !isWatch(*root) {
 		// Wi-Fi registration can retry next boot. A damaged preferences
 		// file must not prevent DNS registration or the CPU overlay refresh.
