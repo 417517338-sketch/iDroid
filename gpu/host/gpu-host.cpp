@@ -459,6 +459,14 @@ class Host {
     say("surfaces: %s (surface RAM %llu MiB, linear textures' rows aligned to %u bytes)",
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
+    // The GPU's own name, as the device says it: the answer to what the display's buffer is
+    // asked for (the display is made before the device is, so the name is not known then).
+    if (info.version == RGFX_DEVICE_INFO_VERSION) {
+      char name[RGFX_DEVICE_NAME_LEN + 1] = {0};
+      uint32_t len = info.name_len < RGFX_DEVICE_NAME_LEN ? info.name_len : RGFX_DEVICE_NAME_LEN;
+      memcpy(name, info.name, len);
+      say("the GPU's name: %s", name);
+    }
     perf_.apply_placement();
     return true;
   }
