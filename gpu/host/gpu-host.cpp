@@ -300,6 +300,7 @@ struct Queue {
   uint64_t last_producer = 0;  // the completion ring's producer at the last look
   uint64_t completed = 0;      // the last command buffer its completion ring says is complete
   uint64_t posted_seen = 0;    // -v: the submission ring's producer at the last look (0: none yet)
+  uint64_t last_posted = 0;     // the sequence number of the last command buffer posted on it
 };
 
 // A surface's block in place: the region block that names its pages, and who holds it.
@@ -340,6 +341,8 @@ struct Client {
   uint32_t context = 0;
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
   std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
+  // The shared events this process holds, by its own object: the port's name of each.
+  std::map<uint64_t, uint64_t> event_names;
   std::vector<Queue> queues;
   uint64_t creating_queue = 0;
   uint64_t wakes = 0;
@@ -865,6 +868,7 @@ class Host {
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
     uint64_t last_told = 0;
+    uint64_t next_stall = 0;  // when the command buffers that do not complete are said
     for (;;) {
       bool raised = false;
       {
@@ -937,7 +941,18 @@ class Host {
           for (Queue& q : c->queues) {
             volatile uint8_t* complete = region_ + q.create.complete_offset;
             uint64_t producer = load64(complete + kProducer);
-            if (g_verbose) note_posted(*c, q);
+            // The posted buffers are looked at whatever the log's level: what they hold and
+            // the events they wait for are said when one of them does not complete.
+            note_posted(*c, q);
+            // The buffers the device does not complete: said whatever the ring does, for a
+            // guest that waits for them waits for ever.
+            {
+              const uint64_t stall_now = record_now_ns();
+              if (stall_now >= next_stall) {
+                next_stall = stall_now + 2000000000ull;  // two seconds
+                report_stalled(*c, q, stall_now);
+              }
+            }
             if (producer == q.last_producer) continue;
             completed |= note_completed(*c, q, complete, producer);
             q.last_producer = producer;
@@ -2020,6 +2035,9 @@ class Host {
           it->second.exporting = false;
           it->second.exported = named;
         }
+        // The process's own object for the event, and the port's name of it: the stall report
+        // says which event a command buffer waits for.
+        c.event_names[event] = name;
       }
       // A name posted and refused, or not answered, may still be taken: let go of behind it.
       if (!named) post(bytes_of(rgfxSharedEventUnnameMessage(name)));
@@ -2040,6 +2058,10 @@ class Host {
     RgfxSharedEventValue answer = {};
     if (reply.size() < sizeof answer) return kIOReturnInternalError;
     memcpy(&answer, reply.data(), sizeof answer);
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      c.event_names[event] = name;
+    }
     rp.out[0] = answer.status;
     rp.out[1] = answer.value;
     return kIOReturnSuccess;
@@ -2235,12 +2257,17 @@ class Host {
           if (g_trace) {
             std::lock_guard<std::mutex> tracing(trace_lock_);
             if (!trace_base_ns_) trace_base_ns_ = done.gpu_start_ns;
-            auto it = posted_text_.find({q.create.obj_id, h.seqno});
+            auto it = posted_.find({q.create.obj_id, h.seqno});
             say("cb %s: seq %llu from %.1f ms ran %.1f ms:%s", c.name.c_str(), (unsigned long long)h.seqno,
                 (static_cast<double>(done.gpu_start_ns) - static_cast<double>(trace_base_ns_)) / 1e6,
-                (done.gpu_end_ns - done.gpu_start_ns) / 1e6, it != posted_text_.end() ? it->second.c_str() : " ?");
-            if (it != posted_text_.end()) posted_text_.erase(it);
-            if (posted_text_.size() > 4096) posted_text_.clear();
+                (done.gpu_end_ns - done.gpu_start_ns) / 1e6, it != posted_.end() ? it->second.text.c_str() : " ?");
+          }
+          {
+            // The buffer is done: it is not a stalled one any more. The entry is left whatever
+            // the log's level, for the stalled ones are said without it.
+            std::lock_guard<std::mutex> tracing(trace_lock_);
+            posted_.erase({q.create.obj_id, h.seqno});
+            if (posted_.size() > 4096) posted_.clear();
           }
         }
       }
@@ -2282,6 +2309,9 @@ class Host {
       if (words[0] == RGFX_CMD_COMMAND_BUFFER && words[1] >= sizeof(RgfxCommandBuffer)) {
         bytes = entry;
         length = words[1];
+        RgfxMsgHeader mh;  // the buffer's own header: its sequence number
+        memcpy(&mh, entry, sizeof mh);
+        seqno = mh.seqno;
       } else if (words[0] == RGFX_CMD_COMMAND_BUFFER_IN_REGION && words[1] >= sizeof(RgfxCommandBufferInRegion)) {
         RgfxCommandBufferInRegion ref;
         memcpy(&ref, entry, sizeof ref);
@@ -2311,6 +2341,9 @@ class Host {
         c.posted_bytes += length;
         std::string text;  // --trace: its encoders, and each render pass's first colour and draws
         std::string kernel;  // the compute encoder's, as last set
+        // The events it waits for: said whatever the log's level, for a buffer that waits for
+        // an event that never comes is a frame that never comes.
+        std::vector<std::pair<uint64_t, uint64_t>> waits;
         uint32_t pass_draws = 0;
         bool in_pass = false;
         uint32_t pipeline_draws = 0;  // the pass's draws when its last pipeline was set
@@ -2378,13 +2411,19 @@ class Host {
           } else if (h.tag == 3) {
             ++c.blits;
             if (trace) end_pass(), text += " B";
-          } else if (trace && (h.tag == 5 || h.tag == 6) && h.len >= sizeof h + 16) {
+          } else if ((h.tag == 5 || h.tag == 6) && h.len >= sizeof h + 16) {
+            // A shared event's signal and wait: the wait is for the event to reach a value.
+            // The bytes are read from the record as it lies (bytes), which is the copy the
+            // trace made of it.
             uint64_t body[2];
-            memcpy(body, record.data() + o + sizeof h, sizeof body);
-            char one[80];
-            snprintf(one, sizeof one, " %s(%llx,%llu)", h.tag == 5 ? "signal" : "wait", (unsigned long long)body[0],
-                     (unsigned long long)body[1]);
-            end_pass(), text += one;
+            memcpy(body, bytes + o + sizeof h, sizeof body);
+            if (h.tag == 6) waits.emplace_back(body[0], body[1]);
+            if constexpr (trace) {
+              char one[80];
+              snprintf(one, sizeof one, " %s(%llx,%llu)", h.tag == 5 ? "signal" : "wait", (unsigned long long)body[0],
+                       (unsigned long long)body[1]);
+              end_pass(), text += one;
+            }
           } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE && h.len >= sizeof h + 8) {
             // --trace-draws: the fragment function of each pipeline a pass sets, and how many
             // draws it had (the count follows the name of the one before).
@@ -2488,15 +2527,78 @@ class Host {
         }
         if constexpr (trace) {
           end_pass();
-          char tail[40];
-          snprintf(tail, sizeof tail, " (%zu bytes)", record.size());
+        }
+        {
+          // What the buffer holds, when it was posted, and the events it waits for: a buffer
+          // the device never completes is said with them (report_stalled).
           std::lock_guard<std::mutex> tracing(trace_lock_);
-          posted_text_[{q.create.obj_id, seqno}] = text + tail;
+          Posted p;
+          if constexpr (trace) {
+            char tail[40];
+            snprintf(tail, sizeof tail, " (%zu bytes)", record.size());
+            p.text = text + tail;
+          }
+          p.at_ns = record_now_ns();
+          p.waits = waits;
+          posted_[{q.create.obj_id, seqno}] = std::move(p);
+          if (seqno > q.last_posted) q.last_posted = seqno;
         }
       }
       at += words[1];
     }
     q.posted_seen = producer;
+  }
+
+  // The command buffers the device has not completed after a while: what they wait for, and
+  // how long they have waited. The guest waits for their completions, so one that never
+  // comes is a frame that never comes. Said once for each, with the event's own name and
+  // the value it holds: a wait for a value the event holds already is the device's own.
+  void report_stalled(Client& c, Queue& q, uint64_t now_ns) {
+    constexpr uint64_t kStallNs = 5000ull * 1000 * 1000;  // five seconds
+    struct Stalled {
+      uint64_t seqno = 0, waited_ms = 0;
+      std::string text;
+      std::vector<std::pair<uint64_t, uint64_t>> waits;
+    };
+    std::vector<Stalled> stalled;
+    {
+      std::lock_guard<std::mutex> tracing(trace_lock_);
+      for (auto& [key, p] : posted_) {
+        if (key.first != q.create.obj_id || p.said) continue;
+        if (now_ns < p.at_ns || now_ns - p.at_ns < kStallNs) continue;
+        p.said = true;
+        Stalled s;
+        s.seqno = key.second;
+        s.waited_ms = (now_ns - p.at_ns) / 1000000;
+        s.text = p.text;
+        s.waits = p.waits;
+        stalled.push_back(std::move(s));
+      }
+    }
+    for (const Stalled& s : stalled) {
+      std::string waits;
+      for (const auto& [obj, value] : s.waits) {
+        char one[160];
+        auto named = c.event_names.find(obj);
+        if (named == c.event_names.end()) {
+          snprintf(one, sizeof one, " the event object %#llx to reach %llu", (unsigned long long)obj,
+                   (unsigned long long)value);
+        } else {
+          uint64_t at = 0;
+          auto e = events_.find(named->second);
+          if (e != events_.end()) at = e->second.value;
+          snprintf(one, sizeof one, " the event %llu (object %#llx) to reach %llu, which is at %llu",
+                   (unsigned long long)named->second, (unsigned long long)obj, (unsigned long long)value,
+                   (unsigned long long)at);
+        }
+        waits += one;
+      }
+      say("%s: the command buffer %llu has waited %llu ms and has not completed (the queue's last "
+          "one that completed is %llu); it waits for%s",
+          c.name.c_str(), (unsigned long long)s.seqno, (unsigned long long)s.waited_ms,
+          (unsigned long long)q.completed, waits.empty() ? " nothing" : waits.c_str());
+      if (!s.text.empty()) say("  it holds: %s", s.text.c_str());
+    }
   }
 
   // A completion's delivery: from the GPU's end of a command buffer (the record's own time) to
@@ -3274,7 +3376,15 @@ class Host {
   std::unordered_map<uint64_t, char> kinds_;         // how a texture was made (note_texture)
   std::unordered_map<uint64_t, uint64_t> where_;     // a heap's or a buffer's place in the region
   std::unordered_map<std::string, int> shown_;       // how often a kernel's uniforms were printed
-  std::map<std::pair<uint64_t, uint64_t>, std::string> posted_text_;  // (queue, seqno): what a buffer holds
+  // (queue, seqno): what a command buffer holds, when it was posted, and the events it
+  // waits for. A buffer the device never completes is said with them (report_stalled).
+  struct Posted {
+    std::string text;
+    uint64_t at_ns = 0;
+    bool said = false;
+    std::vector<std::pair<uint64_t, uint64_t>> waits;  // (event object, value) it waits for
+  };
+  std::map<std::pair<uint64_t, uint64_t>, Posted> posted_;
   uint64_t trace_base_ns_ = 0;
   // The batched submits this host offers the bundle (--no-batch: none), kRgfxKextFeature bits.
   const uint64_t batch_features_ = g_batch ? kRgfxKextFeatureSubmitBatch | kRgfxKextFeatureQueuePublish : 0;
