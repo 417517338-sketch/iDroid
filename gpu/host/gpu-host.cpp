@@ -198,6 +198,15 @@ constexpr uint64_t kSurfaceTotal = kSurfaceRunsFrom + 0x1000;
 constexpr uint64_t kSurfaceTaken = (kSurfaceTotal + kPage - 1) & ~(kPage - 1);
 constexpr uint64_t kSurfaceClientsAt = 12, kSurfaceGenAt = 16;  // in the block's header
 constexpr uint32_t kDisplayRing = 0x4000;
+
+// How often the service thread looks at the queues' rings again, whatever the device raises:
+// the device raises a ring's vector only where the guest armed that ring, so a raise can be
+// late or never come, and a completion must not wait for it.
+constexpr int kRingPollMs = 4;
+// How long a wait for completions may hold before it answers anyway: the guest takes the
+// records from the shared ring itself, so an answer with the count unchanged lets its
+// completion thread run again and look for them.
+constexpr int kWaitLimitMs = 1000;
 // The record ikernel reads a device from (kernel/gpu.cpp).
 struct Record {
   uint32_t magic;
@@ -831,11 +840,14 @@ class Host {
 
   static void raise(void* ctx, uint32_t vector) {
     Host* h = static_cast<Host*>(ctx);
-    if (vector != RGFX_CONTROL_VECTOR) return;
+    // Any raise wakes the service thread, and the vector is counted: the guest gives every
+    // queue the control vector, so a raise of another one is the device's own, and it is
+    // said rather than dropped.
     // Its own lock, held around no call into the device: the library raises inside a
     // register write too.
     std::lock_guard<std::mutex> hold(h->irq_lock_);
     h->raised_++;
+    h->raised_by_vector_[vector & 63]++;
     h->irq_changed_.notify_all();
   }
 
@@ -852,48 +864,69 @@ class Host {
     }
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
+    uint64_t last_told = 0;
     for (;;) {
+      bool raised = false;
       {
         std::unique_lock<std::mutex> hold(irq_lock_);
-        irq_changed_.wait(hold, [&] { return raised_ != serviced; });
+        // The queues' rings are looked at again every few milliseconds, whatever the device
+        // raises: the device raises a ring's vector only where the guest armed that ring, so
+        // a raise can be late or never come, and a completion must not wait for it.
+        irq_changed_.wait_for(hold, std::chrono::milliseconds(kRingPollMs),
+                              [&] { return raised_ != serviced; });
+        raised = raised_ != serviced;
         serviced = raised_;
-      }
-      for (;;) {
-        uint64_t produced = load64(ring0_complete() + kProducer);
-        while (consumed_ != produced) {
-          volatile uint8_t* rec = ring0_complete() + RGFX_RING_HEADER_SIZE + consumed_ % data;
-          RgfxMsgHeader h = {};
-          memcpy(&h, const_cast<uint8_t*>(rec), sizeof(uint32_t) * 2);
-          if (h.size < 8 || h.size % 8 || h.size > data - consumed_ % data) {
-            say("a broken record on the control completion ring (type %u, size %u)", h.type, h.size);
-            abort();
-          }
-          std::vector<uint8_t> bytes(h.size);
-          memcpy(bytes.data(), const_cast<uint8_t*>(rec), h.size);
-          consumed_ += h.size;
-          store64(ring0_complete() + kConsumer, consumed_);
-          if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
-          memcpy(&h, bytes.data(), sizeof h);
-          if (h.type == kPresentCopied) {
-            std::lock_guard<std::mutex> hold(present_lock_);
-            auto pending = copies_.find(h.seqno);
-            if (pending != copies_.end()) {
-              pending->second = CopyState::kDrawn;
-              copy_changed_.notify_all();
-            }
-            continue;
-          }
-          if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
-          std::lock_guard<std::mutex> hold(lock_);
-          auto it = waiters_.find(h.seqno);
-          if (it != waiters_.end() && it->second.type == h.type) {
-            it->second.reply = std::move(bytes);
-            it->second.done = true;
-            it->second.changed.notify_one();
-          }
+        // Once a second, how many raises the device made and by which vectors: a vector of
+        // the device's own (not the control's) is said.
+        const uint64_t now = record_now_ns();
+        if (now - last_told > 1000000000ull) {
+          last_told = now;
+          uint64_t other = 0;
+          for (uint32_t v = 1; v < 64; ++v) other += raised_by_vector_[v];
+          if (other)
+            say("the device raised %llu vector(s), %llu of them not the control's",
+                (unsigned long long)serviced, (unsigned long long)other);
         }
-        arm_control();
-        if (load64(ring0_complete() + kProducer) == consumed_) break;
+      }
+      // The control ring is the device's own: it is taken when the device raised, as before.
+      if (raised) {
+        for (;;) {
+          uint64_t produced = load64(ring0_complete() + kProducer);
+          while (consumed_ != produced) {
+            volatile uint8_t* rec = ring0_complete() + RGFX_RING_HEADER_SIZE + consumed_ % data;
+            RgfxMsgHeader h = {};
+            memcpy(&h, const_cast<uint8_t*>(rec), sizeof(uint32_t) * 2);
+            if (h.size < 8 || h.size % 8 || h.size > data - consumed_ % data) {
+              say("a broken record on the control completion ring (type %u, size %u)", h.type, h.size);
+              abort();
+            }
+            std::vector<uint8_t> bytes(h.size);
+            memcpy(bytes.data(), const_cast<uint8_t*>(rec), h.size);
+            consumed_ += h.size;
+            store64(ring0_complete() + kConsumer, consumed_);
+            if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
+            memcpy(&h, bytes.data(), sizeof h);
+            if (h.type == kPresentCopied) {
+              std::lock_guard<std::mutex> hold(present_lock_);
+              auto pending = copies_.find(h.seqno);
+              if (pending != copies_.end()) {
+                pending->second = CopyState::kDrawn;
+                copy_changed_.notify_all();
+              }
+              continue;
+            }
+            if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
+            std::lock_guard<std::mutex> hold(lock_);
+            auto it = waiters_.find(h.seqno);
+            if (it != waiters_.end() && it->second.type == h.type) {
+              it->second.reply = std::move(bytes);
+              it->second.done = true;
+              it->second.changed.notify_one();
+            }
+          }
+          arm_control();
+          if (load64(ring0_complete() + kProducer) == consumed_) break;
+        }
       }
       take_display_ring();
       {
@@ -908,9 +941,17 @@ class Host {
             if (producer == q.last_producer) continue;
             completed |= note_completed(*c, q, complete, producer);
             q.last_producer = producer;
-            if (producer != load64(complete + kConsumer)) {
-              c->wakes++;
-              client_woke = true;
+            // Every record the ring took counts, whether the guest has taken it or not: the
+            // guest's own reader may take a record before the host looks, and a wake left out
+            // leaves the guest's completion thread asleep for good.
+            c->wakes++;
+            client_woke = true;
+            {
+              static std::atomic<uint64_t> seen{0};
+              const uint64_t n = ++seen;
+              if (n <= 20 || n % 100 == 0)
+                say("a queue's ring took a record (%s): the count is %llu", c->name.c_str(),
+                    (unsigned long long)c->wakes);
             }
           }
           if (client_woke) c->wakes_changed.notify_all();
@@ -1867,10 +1908,17 @@ class Host {
         std::unique_lock<std::mutex> hold(lock_);
         constexpr auto kPeerCheck = std::chrono::milliseconds(200);
         auto next_check = std::chrono::steady_clock::now() + kPeerCheck;
+        const auto began = std::chrono::steady_clock::now();
+        const auto limit = began + std::chrono::milliseconds(kWaitLimitMs);
         while (c.wakes == in[0] && !c.closed) {
           if (peer && !peer->fallback.load(std::memory_order_acquire)) {
             if (peer->gone.load(std::memory_order_acquire)) break;
-            c.wakes_changed.wait(hold);
+            // The wait ends at the limit too: the guest takes the records from the shared
+            // ring itself, so an answer with the count unchanged lets its completion thread
+            // run again and look for them.
+            if (c.wakes_changed.wait_until(hold, limit) == std::cv_status::timeout &&
+                c.wakes == in[0] && !c.closed)
+              break;
             continue;
           }
           c.wakes_changed.wait_until(hold, next_check);
@@ -1883,9 +1931,15 @@ class Host {
             if (is_gone) break;
           }
         }
+        const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - began)
+                                .count();
+        if (waited >= 100) note_wait(c.name, waited, in[0], c.wakes);
         out[0] = c.wakes;
         if (c.closed) return kIOReturnNotOpen;
-        return c.wakes == in[0] ? kIOReturnAborted : kIOReturnSuccess;
+        // The count unchanged at the limit: the guest takes the records from the shared ring
+        // itself, so it is answered to look for them, and it waits again.
+        return kIOReturnSuccess;
       }
       case kRgfxAccelMethodSurfaceBlock:
         // In place alone, as ikernel names the surface's pages in the surface RAM (two inputs
@@ -2455,6 +2509,18 @@ class Host {
   // part's own end by the GPU's waits between parts (wire.rs RgfxCbComplete), so a gap measured
   // from it counts those waits too. The host cannot tell such a buffer apart: it does not offer
   // RGFX_FEATURE_CB_PARTS, so no RGFX_CMD_COMMAND_BUFFER_PART reaches it.
+  // A wait for completions that held: how long it held, the count the guest expected and the
+  // one the host has. The first twenty are said, and every twentieth after that.
+  static void note_wait(const std::string& name, int64_t waited_ms, uint64_t expected,
+                        uint64_t now) {
+    static std::atomic<uint64_t> seen{0};
+    const uint64_t n = ++seen;
+    if (n > 20 && n % 20 != 0) return;
+    say("a wait for completions held %lld ms (%s): the count was %llu, now %llu",
+        (long long)waited_ms, name.c_str(), (unsigned long long)expected,
+        (unsigned long long)now);
+  }
+
   void note_delivery(Client& c, uint64_t start_ns, uint64_t end_ns) {
     if (!end_ns || end_ns < start_ns) return;
     const uint64_t now = record_now_ns();
@@ -3193,6 +3259,7 @@ class Host {
   uint32_t features_ext_ = 0;
 
   std::mutex irq_lock_;  // raised_
+  uint64_t raised_by_vector_[64] = {};  // the vectors the device raised, by their number
   std::condition_variable irq_changed_;
   uint64_t raised_ = 0;
   std::vector<uint8_t> posted_scratch_;  // reused by service_loop's note_posted()
