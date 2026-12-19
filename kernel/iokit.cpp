@@ -848,8 +848,60 @@ void set_prop(Value& dict, const char* key, Value val) {
   dict.dict.emplace_back(key, std::move(val));
 }
 
+namespace {
+
+// The display's own words about colour, format and planes, for a log: they say whether the
+// guest composites into a deep framebuffer.
+std::string display_words(const Value& props) {
+  static const char* kWords[] = {"Pixel", "Color", "Colour", "Plane", "Format", "Layer",
+                                  "Extended", "P3", "Gamut", "HDR", "Attribute"};
+  std::string out;
+  for (const auto& kv : props.dict) {
+    bool wanted = false;
+    for (const char* w : kWords)
+      if (kv.first.find(w) != std::string::npos) { wanted = true; break; }
+    if (!wanted) continue;
+    std::string v;
+    if (kv.second.t == Value::kBool) v = kv.second.b ? "true" : "false";
+    else if (kv.second.t == Value::kNumber) {
+      char b[64];
+      snprintf(b, sizeof b, "%llu (0x%llx)", (unsigned long long)kv.second.num,
+               (unsigned long long)kv.second.num);
+      v = b;
+    } else if (kv.second.t == Value::kString) v = kv.second.s;
+    else if (kv.second.t == Value::kDict) {
+      // The names in it, and the scalars one level down: a format's value may sit there.
+      for (const auto& c : kv.second.dict) {
+        std::string cv;
+        if (c.second.t == Value::kBool) cv = c.second.b ? "true" : "false";
+        else if (c.second.t == Value::kNumber) {
+          char b[64];
+          snprintf(b, sizeof b, "%llu", (unsigned long long)c.second.num);
+          cv = b;
+        } else if (c.second.t == Value::kString) cv = c.second.s;
+        else cv = "(...)";
+        v += (v.empty() ? "" : ", ") + c.first + "=" + cv;
+      }
+    } else if (kv.second.t == Value::kArray) {
+      v = std::to_string(kv.second.arr.size()) + " element(s)";
+    }
+    if (v.empty()) continue;
+    if (out.size() + v.size() > 600) { out += ", ..."; break; }
+    out += (out.empty() ? "" : ", ") + kv.first + "=" + v;
+  }
+  return out;
+}
+
+}  // namespace
+
 void sync_display_timing() {
   if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
+  {
+    int displays = 0;
+    for (const auto& n : g_nodes)
+      if (n.cls == "IOMobileFramebufferShim") ++displays;
+    logf("ikernel: the display: %d display node(s)", displays);
+  }
   auto find_mut = [](Value& dict, const char* key) -> Value* {
     if (dict.t != Value::kDict) return nullptr;
     for (auto& kv : dict.dict)
@@ -862,6 +914,20 @@ void sync_display_timing() {
   const uint32_t hz = hostlink::g_refresh_hz > 0 ? static_cast<uint32_t>(hostlink::g_refresh_hz) : 0;
   for (auto& n : g_nodes) {
     if (n.cls != "IOMobileFramebufferShim") continue;
+    // The guest composites into a deep framebuffer when the display says it can do multi-plane
+    // RGB: Core Animation then renders into RGB10A8_2P_XR10 (550), whose alpha is a plane of
+    // its own, and the copy into that two-plane texture is refused (its TexelPitch is not
+    // built), so no frame reaches the screen. The runtime copies into a linear one only, and
+    // an 8-bit framebuffer is what the firmware's own preference asks for.
+    if (!identity::mac()) {
+      Value no;
+      no.t = Value::kBool;
+      no.b = false;
+      set_prop(n.props, "IOMFBRGBMultiPlaneSupportKey", no);
+    }
+    // What this display says about colour and format: the firmware's own words (a foldable's
+    // inner screen has extended colour, an outer one has not).
+    logf("ikernel: the display %s: %s", n.name.c_str(), display_words(n.props).c_str());
     Value* timings = find_mut(n.props, "TimingElements");
     if (!timings || timings->t != Value::kArray || timings->arr.empty()) continue;
     Value& elem = timings->arr[0];
