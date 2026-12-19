@@ -5148,3 +5148,55 @@ pkg98 有 6 次 `guest breakpoint (brk)`。判读（可复核）：
 | 签名 | 与 b72–b98 相同 ⇒ `adb install -r` 覆盖 |
 
 ★ 只改 GPU 宿主与内核的一行诊断 ⇒ **不用重装固件**。
+
+## 47. b100：桌面出来了，但触摸没反应、帧率 1 fps（pkg99 的判读）
+
+### 47.1 pkg99 说清了三件事
+
+**① 内核这一侧不慢。** `frames:` 的每一对数是「这一帧排上队比上一帧晚了多少 ms」+「排队到上屏花了多少 ms」：
+
+```
+frames: 2 swaps in 9232 ms; behind others 5 ms, for the picture 39 ms each (longest 48); 530+40 8698+48
+```
+
+上屏（等 GPU 的事件 + present）**只花 20–70 ms**；两次 SwapEnd 之间却隔了 **0.5–8.7 秒**。
+⇒ **慢的是访客自己产不出下一帧**，不是显示链路。
+
+**② 设备 97% 的时间闲着。** `the GPU: … 2 command buffers in 3.44 s, 0.8 ms of the GPU's time`，
+而 `delivery: … p50 4 ms, max 5 ms`（GPU 说结束后 0–8 ms 宿主就看到了完成记录）。
+⇒ **不是 GPU 慢，也不是交付慢，是访客根本不提交活干。**
+
+**③ 访客的完成计数卡住，180 次等待有 169 次空等。**
+`a wait for completions held 1000 ms (30582 backboardd): the count was 27, now 27` 反复出现；
+SpringBoard 停在 6、Spotlight 停在 0。
+而 b99 的看门狗 **0 次**（`grep -c 'has not completed'` = 0）
+⇒ **没有命令缓冲被卡住超过 5 秒** ⇒ 缓冲都会完成，只是隔很久才有一批。
+
+### 47.2 触摸：送到了内核，访客的 HID 队列也开着
+
+`touches: 136 moves in 1023 ms; …` 这行**只在「队列已映射 + 通知端口已设」之后**才打，
+⇒ backboardd 打开了触摸屏服务、映射了报告队列、设了通知端口，事件也入队并发过通知。
+但队列只有 **64 KiB**、一次触摸报告 **1.1 KiB** ⇒ **访客 1 fps 读不动的话 0.4 秒就满**，
+「down」被丢 ⇒ 访客只看到一堆 move ⇒ **看起来完全没反应**。
+
+### 47.3 b100 的四处改动
+
+| 位置 | 改动 | 为什么 |
+|---|---|---|
+| `gpu/host/gpu-host.cpp` | 启动时设 `REIMS_VGPU_LOG=warn` | 运行时（reims-vgpu）**默认一行日志都不写**（`logging.rs`：没有变量也没有 hook 就是 Off）。它 warn 级的那几行恰好是「**我卡在等谁 / 扣着谁**」：`surface order: queue 0x…'s buffer 42 has been held 2s at its begin for …` |
+| `gpu/host/gpu-host.cpp` | 每进程每秒一行**节拍**：`the pace of 30582 backboardd: 6 completions (the last 41 ms ago), 13 publishes (the last 12 ms ago)` | 一眼分清「**来宾不提交**」（publishes 停了）还是「**设备不放**」（completions 停了） |
+| `gpu/host/gpu-host.cpp` | 完成环里读了一半的记录**重新读**（`q.read_to`），不再跳过 | 以前一条坏记录会让它**后面所有记录永远不被宿主读到** |
+| `kernel/iokit.cpp` | **触摸队列的账本**：`hid: the queue of the service 12: 136 reports, 3 notices, 0 lost; the guest has read 0 of 145152 bytes` | 「访客读到哪里了」——**head 不动 = 访客没读队列，触摸就是被丢的** |
+| `kernel/iokit.cpp` | 手掌一律带 `kOptCollection` | 以前只在 `identity::mac()`（真 Mac）上加；来宾是 iOS。IOHIDFamily 的 `IOHIDEventOptionIsCollection`：**没有它，系统把父事件当单个触点、忽略 finger 身份** |
+| `kernel/iokit.cpp` | 说出显示那些我们**用零回答**的方法 | `IOMobileFramebufferShim` 只实现了 0/4/5/8/12/18/25/28/29，其余「成功 + 全零」；**来宾的帧节奏可能就在等其中一个** |
+
+### 47.4 交付
+
+| 东西 | 值 |
+|---|---|
+| 版本 | 0.9-70-gDUO / 249 |
+| APK | `IDuo-v0.8-b100.apk` |
+| 补丁 | `idroid-duo-v0.9-min-b100.patch` |
+| 签名 | 与 b72–b99 相同 ⇒ `adb install -r` 覆盖 |
+
+★ 只改 GPU 宿主与内核 ⇒ **不用重装固件**。

@@ -298,6 +298,9 @@ bool peer_gone(int fd) {
 struct Queue {
   RgfxQueueCreate create;
   uint64_t last_producer = 0;  // the completion ring's producer at the last look
+  uint64_t read_to = 0;        // where its records were read to: a record that was not
+                                // whole is read again, not skipped
+  uint64_t broken = 0;         // the records that were not whole, said once
   uint64_t completed = 0;      // the last command buffer its completion ring says is complete
   uint64_t posted_seen = 0;    // -v: the submission ring's producer at the last look (0: none yet)
   uint64_t last_posted = 0;     // the sequence number of the last command buffer posted on it
@@ -347,6 +350,11 @@ struct Client {
   uint64_t creating_queue = 0;
   uint64_t wakes = 0;
   std::condition_variable wakes_changed;  // guarded by Host::lock_: wakes, closed, or calls == 0
+  // The pace of its GPU: the completions the device gave it and the times the guest
+  // published its queues, and when each was last. A guest's frame waits for the one of
+  // the two that is late.
+  uint64_t completions_moved = 0, publishes = 0;
+  uint64_t last_completion_ns = 0, last_publish_ns = 0, pace_told_ns = 0;
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
   uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0;
   // The delivery of completions, as the record's own times say: from the GPU ending a command
@@ -961,12 +969,35 @@ class Host {
             // leaves the guest's completion thread asleep for good.
             c->wakes++;
             client_woke = true;
+            // The completions the device gave the client, and when it last gave one: a
+            // guest's frame waits for the completion of its buffer, and for the guest to
+            // publish the next one.
+            c->last_completion_ns = record_now_ns();
+            ++c->completions_moved;
             {
               static std::atomic<uint64_t> seen{0};
               const uint64_t n = ++seen;
               if (n <= 20 || n % 100 == 0)
                 say("a queue's ring took a record (%s): the count is %llu", c->name.c_str(),
                     (unsigned long long)c->wakes);
+            }
+          }
+          // Once a second, the pace of the client's GPU: the completions the device gave
+          // it, and the times the guest published its queues. A guest's frame waits for
+          // the one of the two that is late.
+          {
+            const uint64_t now = record_now_ns();
+            if (!c->pace_told_ns) c->pace_told_ns = now;
+            else if (now - c->pace_told_ns >= 1000000000ull) {
+              c->pace_told_ns = now;
+              if (c->last_completion_ns || c->last_publish_ns)
+                say("the pace of %s: %llu completions (the last %llu ms ago), %llu publishes (the last %llu ms ago)",
+                    c->name.c_str(), (unsigned long long)c->completions_moved,
+                    (unsigned long long)(c->last_completion_ns ? (now - c->last_completion_ns) / 1000000 : 0),
+                    (unsigned long long)c->publishes,
+                    (unsigned long long)(c->last_publish_ns ? (now - c->last_publish_ns) / 1000000 : 0));
+              c->completions_moved = 0;
+              c->publishes = 0;
             }
           }
           if (client_woke) c->wakes_changed.notify_all();
@@ -1898,6 +1929,9 @@ class Host {
               Ring ring = {region_ + it->create.submit_offset};
               kept = true;
               rings = rgfxQueuePublish(ring, static_cast<uint32_t>(it->create.submit_offset), in[1], in[2], &word);
+              // The guest published its queue: its work reached the device.
+              c.last_publish_ns = record_now_ns();
+              ++c.publishes;
             }
           }
           const double before = g_trace ? trace_now_ms() : 0;
@@ -2227,12 +2261,22 @@ class Host {
 
   bool note_completed(Client& c, Queue& q, volatile uint8_t* complete, uint64_t producer) {
     const uint64_t data = q.create.complete_data_size;
-    if (!data || producer - q.last_producer > data) return false;  // (overrun: nothing to read whole)
+    if (!data || producer - q.read_to > data) return false;  // (overrun: nothing to read whole)
     bool moved = false;
-    for (uint64_t at = q.last_producer; at + 8 <= producer;) {
+    uint64_t at = q.read_to;
+    for (; at + 8 <= producer;) {
       uint32_t words[2];
       memcpy(words, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof words);
-      if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data) break;
+      if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data) {
+        // A record that is not whole: the device writes a record before it moves the
+        // ring's producer, so one read half is one still being written. It is read again
+        // at the next look and the ring's count is not moved past it: a record skipped is
+        // a completion the guest is never told of.
+        if (++q.broken <= 3)
+          say("%s: the completion ring's record at %llu is not whole (%u bytes); it is read again",
+              c.name.c_str(), (unsigned long long)(at % data), words[1]);
+        break;
+      }
       if (g_trace && words[1] >= sizeof(RgfxMsgHeader)) {
         RgfxMsgHeader h;
         memcpy(&h, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof h);
@@ -2273,6 +2317,7 @@ class Host {
       }
       at += words[1];
     }
+    q.read_to = at;
     return moved;
   }
 
@@ -3563,6 +3608,12 @@ static void start_binder_pool() {
 
 int main(int argc, char** argv) {
   exit_on_sigterm();
+  // The runtime's own log (reims-vgpu's logging.rs): it is off unless the variable is
+  // set, and its warnings name what the runtime holds and what it refuses, which is what
+  // a guest's frame waits for. Warn is the level where each kind of line is said; a run
+  // that wants them all may set the variable to info or to debug.
+  if (!getenv("REIMS_VGPU_LOG")) setenv("REIMS_VGPU_LOG", "warn", 1);
+  say("the runtime's log: %s", getenv("REIMS_VGPU_LOG"));
   int arg = 1;
   const char* relay = nullptr;
   const char* driver = nullptr;

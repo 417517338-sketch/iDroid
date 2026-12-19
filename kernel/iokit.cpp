@@ -2201,6 +2201,9 @@ struct HidService {
   uint32_t notify_port = 0;      // the client's receive right, by name
   uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
   uint32_t pointer_buttons = 0;
+  // Its queue's counts: the reports written to it, the notifications sent for them, the
+  // events lost (no client yet, or a queue full), and when they were last said.
+  uint64_t reports = 0, notices = 0, dropped = 0, told = 0;
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
@@ -2290,7 +2293,11 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
 // reader is only told when the queue goes from empty to not, so an event queued before then
 // would leave every later one unread.
 void hid_enqueue(HidService& d, const void* data, uint32_t size) {
-  if (!d.queue || !d.notify_port) return;
+  if (!d.queue || !d.notify_port) {
+    // No client has the queue, or has no port to be told by: the event is lost.
+    __atomic_add_fetch(&d.dropped, 1, __ATOMIC_RELAXED);
+    return;
+  }
   uint32_t head = __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE);
   uint32_t tail = __atomic_load_n(&d.queue[2], __ATOMIC_ACQUIRE);
   uint8_t* entries = reinterpret_cast<uint8_t*>(d.queue + 3);
@@ -2306,13 +2313,18 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
       memcpy(entries + 4, data, size);
       new_tail = entry;
     } else {
-      return;  // full: the event is lost
+      // Full: the event is lost. The queue is 64 KiB and a touch report is over a
+      // kilobyte, so a guest that does not read its queue loses its touches in a
+      // second; the count says how many.
+      __atomic_add_fetch(&d.dropped, 1, __ATOMIC_RELAXED);
+      return;
     }
   } else if (head - tail > entry) {
     memcpy(entries + tail, &size, 4);
     memcpy(entries + tail + 4, data, size);
     new_tail = tail + entry;
   } else {
+    __atomic_add_fetch(&d.dropped, 1, __ATOMIC_RELAXED);
     return;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
@@ -2320,6 +2332,26 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
     // Data available: an empty message to the notification port.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
     ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+    __atomic_add_fetch(&d.notices, 1, __ATOMIC_RELAXED);
+  }
+  __atomic_add_fetch(&d.reports, 1, __ATOMIC_RELAXED);
+  // Once a second, what the queue holds: the reports written, the notifications sent, the
+  // events lost, and the guest's own place in it (its head): a queue the guest does not
+  // read fills, and its events are lost.
+  {
+    const uint64_t now = commpage::absolute_time();
+    const uint64_t told = __atomic_load_n(&d.told, __ATOMIC_RELAXED);
+    if (!told) {
+      __atomic_store_n(&d.told, now, __ATOMIC_RELAXED);
+    } else if (now - told >= commpage::kFrequency) {
+      __atomic_store_n(&d.told, now, __ATOMIC_RELAXED);
+      const uint32_t head = __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE);
+      const uint32_t tail = __atomic_load_n(&d.queue[2], __ATOMIC_ACQUIRE);
+      logf("hid: the queue of the service %d: %llu reports, %llu notices, %llu lost; the guest has read %u of %u bytes",
+           d.node, (unsigned long long)__atomic_load_n(&d.reports, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&d.notices, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&d.dropped, __ATOMIC_RELAXED), head, tail);
+    }
   }
 }
 
@@ -2447,7 +2479,11 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     q[n++].e = e;
   }
   head.options = kHidOptAbsolute | (active ? kOptRange | kOptTouch : 0);
-  hand.options = head.options | kOptDisplayIntegrated | (mac ? kOptCollection : 0);
+  // The hand is a collection of its fingers, and the option says so: without it the
+  // system uses the parent as a single contact and ignores the identities of its finger
+  // children (IOHIDFamily's IOHIDEventTypes.h). A guest that is not a Mac is an iOS,
+  // whose own digitizer says it as well.
+  hand.options = head.options | kOptDisplayIntegrated | kOptCollection;
   hand.x = mac && active ? sum_x / active : f.x;
   hand.y = mac && active ? sum_y / active : f.y;
   q[0].h = head;
@@ -3870,6 +3906,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (cls == "IOMobileFramebufferShim") {
         // The panel geometry (CLI --panel override or identity::get()). Everything else answers
         // success with zeros.
+        // A method of the display this kernel does not implement is said once: the
+        // guest's frames may be paced by one of them.
+        if (selector != 0 && selector != 4 && selector != 5 && selector != 8 && selector != 12 &&
+            selector != 18 && selector != 25 && selector != 28 && selector != 29 &&
+            !said_before(0xC0600000ull | selector))
+          logf("ikernel: the display: the method %u is answered with zeros", selector);
         if (selector == 0) {
           // The mode the guest picks of the ones the display publishes, by their IDs (the
           // colour mode's, then the timing's). It is answered with success, as it was; the two
