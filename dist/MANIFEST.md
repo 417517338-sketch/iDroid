@@ -23,6 +23,18 @@
 | `IDuo-latest.apk`（固定地址，永远是最新的一版） | 服务器、资料空间 |
 | 发布页 `index.html` | 服务器、资料空间（源在 `docs/index.html`） |
 
+## GitHub 上的位置
+
+| 件 | 位置 |
+|---|---|
+| 仓库（源码、文档、脚本） | `417517338-sketch/iDroid-Duo`，默认分支 `backup/duo-v0.9-min`，每版快照 `duo-bNNN` |
+| 这一版的快照 | `417517338-sketch/iDroid-Duo` 的 `duo-b102`（`91a8d06`），标签 `b102` |
+| 上游 fork | `417517338-sketch/iDroid` 的 `feature/duo-v0.9-min`（同一个 `91a8d06`）；强推前的旧状态留在 `backup/duo-v0.9-min-b69`（`10c8d1a`） |
+| 发布 | `417517338-sketch/iDroid-Duo` 的 Release `b102`：APK、补丁、交接、评估、说明、验收脚本、签名密钥 |
+
+补丁在 upstream v0.9（`aece28c`）上干净应用后得到 127 个提交，所得的树与本仓库的 HEAD 只差
+`dist/` 下的两个产物（补丁按设计不含二进制）。
+
 ## 装完要看什么
 
 1. `frames: N swaps in M ms` 的 N 是不是三位数（b101 是 5，b99 是 411）；
