@@ -903,6 +903,77 @@ bool flags_prop(const std::string& name) { return name.find("Flag") != std::stri
 // The bit for the extended colours in the window server's flags.
 constexpr uint64_t kExtendedColourBit = 0x8;
 
+// A boolean property's value.
+Value make_bool(bool b) {
+  Value v;
+  v.t = Value::kBool;
+  v.b = b;
+  return v;
+}
+
+// The display's modes, as the paravirtual display publishes them and the guest reads them
+// (tools/fwprep/macos.go publishes the same pair for macOS): a colour mode, whose depth says
+// how many bits a pixel has, and a timing, the panel's size and its rate. Without them the
+// guest has no mode to pick: its framebuffer reports no timing, so Core Animation takes its
+// beat from a default or from an environment variable (kernel/main.cpp's --refresh) instead of
+// from the display, and it composites into a surface of a size of its own.
+void publish_display_modes(Value& props, uint32_t w, uint32_t h, uint32_t hz) {
+  if (!props.get("ColorElements")) {
+    Value colors;
+    colors.t = Value::kArray;
+    Value color;
+    color.t = Value::kDict;
+    set_prop(color, "ID", make_num(1, 32));
+    set_prop(color, "PixelEncoding", make_num(0, 32));
+    set_prop(color, "Depth", make_num(8, 32));
+    set_prop(color, "Colorimetry", make_num(1, 32));
+    set_prop(color, "EOTF", make_num(0, 32));
+    set_prop(color, "DynamicRange", make_num(0, 32));
+    set_prop(color, "Range", make_num(0, 32));
+    set_prop(color, "Score", make_num(1, 32));
+    colors.arr.push_back(std::move(color));
+    set_prop(props, "ColorElements", std::move(colors));
+    logf("ikernel: the display: the colour mode is published: 8 bits a pixel");
+  }
+  if (!props.get("TimingElements")) {
+    Value timings;
+    timings.t = Value::kArray;
+    Value elem;
+    elem.t = Value::kDict;
+    set_prop(elem, "ID", make_num(1, 32));
+    set_prop(elem, "IsPreferred", make_bool(true));
+    set_prop(elem, "IsVirtual", make_bool(false));
+    set_prop(elem, "Score", make_num(1, 32));
+    Value ha;
+    ha.t = Value::kDict;
+    set_prop(ha, "Active", make_num(w, 32));
+    set_prop(ha, "Total", make_num(w + 80, 32));
+    if (hz) {
+      const uint64_t rate16 = static_cast<uint64_t>(hz) << 16;
+      set_prop(ha, "SyncRate", make_num(rate16, 32));
+      set_prop(ha, "PreciseSyncRate", make_num(rate16, 32));
+    }
+    set_prop(elem, "HorizontalAttributes", std::move(ha));
+    Value va;
+    va.t = Value::kDict;
+    set_prop(va, "Active", make_num(h, 32));
+    set_prop(va, "Total", make_num(h + 60, 32));
+    if (hz) {
+      const uint64_t rate16 = static_cast<uint64_t>(hz) << 16;
+      set_prop(va, "SyncRate", make_num(rate16, 32));
+      set_prop(va, "PreciseSyncRate", make_num(rate16, 32));
+    }
+    set_prop(elem, "VerticalAttributes", std::move(va));
+    Value colors;
+    colors.t = Value::kArray;
+    colors.arr.push_back(make_num(1, 32));
+    set_prop(elem, "ColorModes", std::move(colors));
+    timings.arr.push_back(std::move(elem));
+    set_prop(props, "TimingElements", std::move(timings));
+    logf("ikernel: the display: the timing is published: %u x %u at %u Hz", w, h, hz);
+  }
+}
+
 // The display's own words about colour, format and planes, for a log: they say whether the
 // guest composites into a deep framebuffer.
 std::string display_words(const Value& props) {
@@ -978,6 +1049,9 @@ void sync_display_timing() {
       no.b = false;
       set_prop(n.props, "IOMFBRGBMultiPlaneSupportKey", no);
     }
+    // The modes the guest picks of: the display has none of its own, so they are published
+    // here, as the paravirtual display publishes them.
+    publish_display_modes(n.props, w, h, hz);
     // What this display says about colour and format: the firmware's own words (a foldable's
     // inner screen has extended colour, an outer one has not).
     logf("ikernel: the display %s: %s", n.name.c_str(), display_words(n.props).c_str());
@@ -3782,7 +3856,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (cls == "IOMobileFramebufferShim") {
         // The panel geometry (CLI --panel override or identity::get()). Everything else answers
         // success with zeros.
-        if (selector == 8 && scalar_out >= 2) {  // GetDisplaySize
+        if (selector == 0) {
+          // The mode the guest picks of the ones the display publishes, by their IDs (the
+          // colour mode's, then the timing's). It is answered with success, as it was; the two
+          // IDs are said, to see which of the published ones the guest took.
+          logf("ikernel: the display: the mode %llu, %llu is set",
+               scalars.empty() ? 0ull : (unsigned long long)scalars[0],
+               scalars.size() < 2 ? 0ull : (unsigned long long)scalars[1]);
+        } else if (selector == 8 && scalar_out >= 2) {  // GetDisplaySize
           oscal[0] = kPanelWidth;
           oscal[1] = kPanelHeight;
         } else if (selector == 28 && scalar_out >= 1) {  // GetDotPitch
