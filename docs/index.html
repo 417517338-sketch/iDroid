@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b93</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b94</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -33,77 +33,78 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b93</h1>
-<p class="sub"><b>GPU 路线：画面出来了，现在量帧率。</b>
-b92 的帧真的上了屏（<b>苹果 logo</b>），swap 不再被丢，宿主也开始数帧。
-b93 回答<b>帧率卡在哪</b>，并第一次把<b>访客自己的 swap 节奏</b>变成一行每秒的读数。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b94</h1>
+<p class="sub"><b>找到了病根：这台显示器从来没有报过时序。</b>
+b93 的日志第一次把访客<span>为什么不出帧</span>量了出来：它 137 秒才 swap 一次，
+而等画面只用 2–25 ms ⇒ <b>不是搬帧慢，是访客不画</b>。
+而访客不画的原因，就在 b93 刚打印出来的那行属性里。</p>
 
-<div class="ok"><b>与 b72–b92 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b93.apk</code><br>
-<b>不用重装固件</b>（b93 只改内核与 app）。若这一版黑了，服务器上的 <code>IDuo-v0.8-b92.apk</code> 可直接覆盖回去。</div>
+<div class="ok"><b>与 b72–b93 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b94.apk</code><br>
+<b>不用重装固件</b>（b94 只改内核）。</div>
 
-<h2>b92 的日志：帧真的到了</h2>
-<pre>ikernel: the framebuffer: swap 1 surface 1: 1878x2670, 8 byte(s) an element, 0 plane(s),
-  format 0x77343061, a row of 15040 bytes, 40157184 bytes in all: the layout is fine
-gpu-host: the display: 2 frames to the app in 4.03 s (3 presents asked, 1 released, 0 dropped,
-  0 waits for release, 1 held; dropped: 0 no link, 0 no layer, 0 hidden, 0 no buffer, 0 no id,
-  0 not sent, 0 no image)</pre>
+<h2>b93 的日志：显示节点的全部属性</h2>
+<pre>ikernel: the display disp0: all of it: IOClass=IOMobileFramebufferShim, IOProviderClass=AppleARMIODevice,
+  IOUserClientClass=IOMobileFramebufferUserClient, IOMFBDisplayExternal=false,
+  IOMFBNumLayers=MaxNumLayers=1 (0x1), FullFrameRequired=true, IOMFBRGBMultiPlaneSupportKey=false</pre>
+<ul>
+<li><b>没有 TimingElements、没有 ColorElements、没有 DisplayAttributes、没有 IOMFBDisplayRefresh、没有 IOFBTransform。</b></li>
+<li>⇒ b93 的两处改动（PixelFormat→BGRA、关掉扩展色彩）<b>是空操作</b>，没有可改的键 ⇒ 那条路不存在。</li>
+<li>⇒ <code>its mode:</code> 根本没打印 ⇒ 内核里「设置宽高/刷新率/IOFBTransform」那段代码<b>从来没执行过</b>。</li>
+</ul>
 
-<h2>帧率卡在哪：三条读数</h2>
+<h2>访客自己的出帧节奏（b93 新加的 --log frames）</h2>
+<pre>frames: 3 swaps in 5042 ms; ... for the picture 21 ms each (longest 25)
+frames: 1 swaps in 17628 ms; ... for the picture 2 ms each (longest 2)
+frames: 1 swaps in 136892 ms; ... for the picture 10 ms each (longest 10)</pre>
+<p>⇒ <b>访客 137 秒才 swap 一次</b>；<b>等画面只要 2–25 ms</b> ⇒ 瓶颈是访客不画，不是搬帧。<br>
+我们自己的注释早就写着：<i>“The framebuffer here reports no timing, so Core Animation takes its display's
+beat from its default or from an environment variable.”</i> ⇒ 访客拿到的是<b>一台没有时序的显示器</b>。</p>
+
+<h2>b94 改了什么：把它补成一台有模式的显示器</h2>
+<p>照上游 macOS 路径<b>已经有的同一个结构</b>（<code>tools/fwprep/macos.go</code> 里手工造的 disp0 节点）：</p>
 <table>
-<tr><th>读数</th><th>值</th><th>意思</th></tr>
-<tr><td><code>the GPU: … 2 command buffers in 4.03 s, 2.5 ms of the GPU's time</code></td><td><b>0.4–2.5 ms/帧</b></td><td><b>GPU 算力不是瓶颈</b></td></tr>
-<tr><td><code>calls: … 4/0x105:19x567.4ms</code></td><td><b>≈30 ms/次 present</b></td><td>搬一帧要 30 ms</td></tr>
-<tr><td><code>the frame hint: … took 30.5 ms from swap to picture</code></td><td>中位 30.5 ms</td><td>swap → 画面</td></tr>
+<tr><th>新发布的属性</th><th>内容</th><th>为什么</th></tr>
+<tr><td><code>ColorElements</code></td><td><b>Depth = 8</b>、PixelEncoding 0、Colorimetry 1、EOTF 0、DynamicRange 0、Range 0、ID 1、Score 1</td><td><b>8 bit/像素</b> ⇒ 帧缓冲 40 MB → 10 MB ⇒ present 快约 4 倍</td></tr>
+<tr><td><code>TimingElements</code></td><td>Active 1878×2670、Total +80/+60、SyncRate/PreciseSyncRate = 刷新率、ColorModes=[1]、ID 1、IsPreferred</td><td>访客第一次知道<b>屏幕多大、多快</b></td></tr>
+<tr><td>既有代码</td><td>Active/Total、SyncRate、IOFBTransform、IOMFBDisplayRefresh</td><td>之前全被 <code>continue</code> 跳过</td></tr>
+<tr><td>user client selector 0</td><td>把访客选的（颜色 ID, 时序 ID）打出来</td><td>知道它选了哪个（行为不变，仍答成功）</td></tr>
 </table>
-<p>⇒ 这 30 ms 里绝大部分是<b>搬 39 MB 的浮点帧缓冲</b>（访客给的是 8 字节/像素的 0x77343061）。
-访客若用 <b>8bit（4 字节/像素，10 MB）</b>，同样的活约 8 ms ⇒ <b>理论上快约 4 倍</b>。
-<b>格式只能由访客自己选</b>（它给的是 float 数据，我们替它改只会花屏），所以 b93 去找访客的<b>决定点</b>。</p>
+<p>★ 依据：<code>tools/fwprep/macos.go</code> ＋ <code>reims-vgpu/guest/kext/src/RgfxMobileModes.hpp</code>
+（「the framebuffer publishes as its <b>TimingElements and ColorElements</b>, and the mode
+<b>set_digital_out_mode</b> takes by their IDs」）＋ <code>ReimsGraphicsMobile.cpp</code> 的
+<code>set_digital_out_mode()</code>（<b>它同时写下显示的宽高</b>）。<br>
+★ 离线比对脚本 <code>tools/check_modes.py</code>（随补丁一起）：内核发布的模式与 macOS 路径发布的
+<b>键集合与颜色模式的数值逐项一致</b> ⇒ 抄错键或抄错数字在本机就被挡住。</p>
 
-<h2>b93 改了什么</h2>
+<h2>装机后请回答七件事</h2>
 <ol>
-<li><b>内核</b>：显示节点<b>与它的模式</b>的属性<b>全部</b>打进日志
-    （<code>all of it:</code> / <code>its mode:</code>）——第一次能看见访客到底被喂了哪些显示属性。</li>
-<li><b>内核</b>：名字含 <code>PixelFormat</code> 的数值属性 ⇒ 换成 8bit 的 <code>'BGRA'</code>（0x42475241），并打印改前改后。</li>
-<li><b>内核</b>：<b>扩展色彩（extended colours）关掉</b>——依据 <code>tools/fwprep/cache.go</code> 里我们自己记下的
-    因果链（窗口服务器显示 flags 的 <b>bit 3 = extended colours</b>，它同时<b>决定帧缓冲的格式</b>）：
-    布尔属性名含 <code>Extended</code>+<code>Color/Colour</code> ⇒ 置 false；数值属性名含 <code>Flag</code> ⇒ 清 bit 3。
-    每一处改动都打印「改前 → 改后」。</li>
-<li><b>app</b>：给内核加 <code>--log frames</code> ⇒ 每秒一行
-    <code>frames: N swaps in M ms; behind others X ms, for the picture Y ms each (longest Z)</code>
-    ⇒ <b>访客自己的 swap 节奏</b>（屏幕流畅度的上限）第一次有直接读数。</li>
+<li><b>屏幕现在是什么画面？</b>（截个图；上一轮那张是苹果 logo + 黑屏）</li>
+<li><code>all of it:</code> 里有没有 <b>ColorElements / TimingElements / IOMFBDisplayRefresh / IOFBTransform</b>？</li>
+<li>有没有 <code>the colour mode is published</code> 与 <code>the timing is published</code> 两行？</li>
+<li><code>its mode: …</code> 说了什么？</li>
+<li>有没有 <code>the mode X, Y is set</code>（访客选了哪个颜色/时序 ID）？</li>
+<li><b><code>frames: N swaps in M ms</code> 每秒那行，N 是多少？</b></li>
+<li>访客 surface 还是 <b>552（8 字节）</b>还是变成 <b>BGRA8（4 字节）</b>？</li>
 </ol>
-
-<h2>装机后请回答八件事</h2>
-<ol>
-<li><b>屏幕还有画面吗？</b></li>
-<li>logcat 里有没有 <code>display link: frame N</code>？<b>N 到多少？</b></li>
-<li>gpu-host.log 里有没有 <code>the display: N frames to the app</code>？<b>N 是多少？</b></li>
-<li><b><code>the display disp0: all of it: …</code> 里有没有 PixelFormat / Flag / Extended / Colour 这些键？值是什么？</b></li>
-<li><code>its mode: …</code> 里有没有像素格式？</li>
-<li>有没有 <code>… was true, now false</code> 或 <code>… (the extended colours are off)</code> 这种<b>我们真的改了什么</b>的行？</li>
-<li><b><code>frames: N swaps in M ms; …</code> 每秒那行，N 是多少？</b></li>
-<li>访客的 surface 还是 552（8 字节）还是变成 BGRA8（4 字节）？</li>
-</ol>
-<div class="warn"><b>★ 请等访客开机完成、面板保持可见约 1 分钟再取日志</b>——
-上一轮采到的 0.1–0.4 fps 是<b>开机期</b>、且面板被我们 app 的设置界面盖住时的数据，不是稳态。</div>
 
 <h2>离线验收（全过）</h2>
-<pre>版本 0.9-63-gDUO / 242        签名与 b72–b92 相同（SHA-256 dc07d8cc…7839）
+<pre>版本 0.9-64-gDUO / 243        签名与 b72–b93 相同（SHA-256 dc07d8cc…7839）
 libgpuhost.so 是我们的          libreims_vgpu.so / Metal bundle 是官方 v0.9 的
 宿主的 usage 仍是 0x103
-内核：all of it / its mode / PixelFormat→BGRA / 扩展色彩关掉 / swap 的判定都在
-app：给内核的 --log frames
+内核：颜色模式与时序的发布（三个新字符串）+ b93 的全部字符串
+tools/check_modes.py：内核与 macOS 路径发布的模式逐项一致
 fwprep：偏好在 job 里每次都写</pre>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b93）</span></a>
-  <a href="IDuo-v0.8-b93.apk"><b>IDuo-v0.8-b93.apk</b><span>APK · 0.9-63-gDUO / 242 · 与 b72–b92 同签名</span></a>
-  <a href="IDuo-v0.8-b92.apk"><b>IDuo-v0.8-b92.apk</b><span>上一版（b92，画面出来的那一版）· 0.9-62-gDUO / 241 · 同签名</span></a>
-  <a href="交接_b93.md"><b>交接_b93.md</b><span>这一版：帧率卡在哪、扩展色彩关掉、--log frames</span></a>
-  <a href="交接_b92.md"><b>交接_b92.md</b><span>上一版：换帧被丢的原因、按形状认帧缓冲、偏好每次开机都写</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 39/40 节 = 这两轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b93.patch"><b>idroid-duo-v0.9-min-b93.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b94）</span></a>
+  <a href="IDuo-v0.8-b94.apk"><b>IDuo-v0.8-b94.apk</b><span>APK · 0.9-64-gDUO / 243 · 与 b72–b93 同签名</span></a>
+  <a href="IDuo-v0.8-b93.apk"><b>IDuo-v0.8-b93.apk</b><span>上一版（b93，画面出来的那一版）· 0.9-63-gDUO / 242 · 同签名</span></a>
+  <a href="交接_b94.md"><b>交接_b94.md</b><span>这一版：显示器没有时序、访客不出帧、补上颜色模式与时序</span></a>
+  <a href="交接_b93.md"><b>交接_b93.md</b><span>上一版：显示属性全打出来、--log frames</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 40/41 节 = 这两轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b94.patch"><b>idroid-duo-v0.9-min-b94.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="check_modes.py"><b>check_modes.py</b><span>离线比对：内核发布的模式与 macOS 路径是否一致</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>
   <a href="triage.sh"><b>triage.sh</b><span>日志包自检：包里有什么、关键行在哪</span></a>

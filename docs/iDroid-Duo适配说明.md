@@ -4763,3 +4763,74 @@ gpu-host: the display: 2 frames to the app in 4.03 s (3 presents asked, 1 releas
 
 ★ **若 `all of it:` 里根本没有这些键** ⇒ 「显示属性」这条路没有决定点，
 下一轮转向**访客里选帧缓冲格式的那段代码**与 **CA 读偏好的地方**。
+
+## 41. b94：帧缓冲**从来没有报过时序**——把它补成一台有模式的显示器（2026-12-19）
+
+### 41.1 b93 的日志（pkg94）：三条硬结论
+
+**(1) 这台显示器没有模式。** b93 的 `all of it:` 把显示节点的属性全打了出来：
+
+```
+ikernel: the display disp0: all of it: IOClass=IOMobileFramebufferShim, IOProviderClass=AppleARMIODevice,
+  IOUserClientClass=IOMobileFramebufferUserClient, IOMFBDisplayExternal=false,
+  IOMFBNumLayers=MaxNumLayers=1 (0x1), FullFrameRequired=true, IOMFBRGBMultiPlaneSupportKey=false
+```
+
+- **没有 TimingElements、没有 ColorElements、没有 DisplayAttributes、没有 IOMFBDisplayRefresh、没有 IOFBTransform。**
+- ⇒ b93 的两处改动（`PixelFormat`→BGRA、关掉扩展色彩）**是空操作**（没有可改的键）；
+  **「显示属性里有扩展色彩」这条路不存在**。
+- ⇒ `its mode:` 根本没打印 ⇒ 内核 `find_mut(n.props, "TimingElements")` 找不到就 `continue`
+  ⇒ **内核里「设置宽高 / 刷新率 / IOFBTransform / 物理尺寸」那段代码从来没执行过。**
+- ★ 我们自己的注释早就写着（`kernel/main.cpp` 的 `--refresh`）：
+  「The framebuffer here reports no timing, so Core Animation takes its display's beat from its default
+  (60 a second) or from this variable of its render server's environment.」
+
+**(2) 访客自己极少出帧**（b93 的 `--log frames`）：
+
+```
+frames: 3 swaps in 5042 ms; behind others 0 ms, for the picture 21 ms each (longest 25); 0+24 69+15 4972+25
+frames: 1 swaps in 2289 ms; behind others 2 ms, for the picture 5 ms each (longest 5); 2307+7
+frames: 1 swaps in 17628 ms; behind others 0 ms, for the picture 2 ms each (longest 2); 17633+2
+frames: 1 swaps in 136892 ms; behind others 0 ms, for the picture 10 ms each (longest 10); 136884+10
+```
+
+⇒ 访客 137 秒才 swap 一次；**等画面只要 2–25 ms** ⇒ **搬帧不是瓶颈，访客不画才是**。
+（b93 之前把 30 ms/present 当成瓶颈，那是开机期的读数。）
+
+**(3) `0xe00002cd` 是我们自己的返回码**：`kernel/gpu.cpp:41` 的 `kIOReturnNotOpen`。
+⇒ 海报进程 MercuryPosterEx 的 present（0x105）与等完成（0x107）被我们拒了，
+且发生在 `the app has no surface` **之前** ⇒ 连接/上下文的问题，不是格式。
+
+### 41.2 b94 改的（只改内核）
+
+**把显示节点补成一台有模式的显示器**——照上游 macOS 路径已经有的**同一个结构**
+（`tools/fwprep/macos.go` 里手工造的 `disp0` 节点）：
+
+| 新发布的属性 | 内容 | 为什么 |
+|---|---|---|
+| `ColorElements` | `Depth=8`、PixelEncoding 0、Colorimetry 1、EOTF 0、DynamicRange 0、Range 0、ID 1、Score 1 | **8 bit/像素** ⇒ 帧缓冲 40 MB → 10 MB ⇒ present 快约 4 倍 |
+| `TimingElements` | Active 1878×2670、Total +80/+60、SyncRate/PreciseSyncRate = 刷新率、ColorModes=[1]、ID 1、IsPreferred | 访客第一次知道**屏幕多大、多快** |
+| 既有代码因此第一次执行 | Active/Total、SyncRate、IOFBTransform、IOMFBDisplayRefresh、DisplayAttributes 的物理尺寸 | 之前全被 `continue` 跳过 |
+| user client selector 0 | 把访客选的（颜色 ID, 时序 ID）打出来 | 知道它选了哪个（行为不变，仍答成功） |
+
+★ **依据**：`tools/fwprep/macos.go`（上游在 macOS 上造的同一个节点，键与值逐项一致）＋
+`reims-vgpu/guest/kext/src/RgfxMobileModes.hpp`：
+「the framebuffer publishes as its **TimingElements and ColorElements**, and the mode
+**set_digital_out_mode** takes by their IDs」；`ReimsGraphicsMobile.cpp` 的 `publishMobileModes()`
+与 `set_digital_out_mode(colorId, timingId)`（**它同时写下显示的宽高**）。
+
+★ **离线比对**（`tools/check_modes.py`，随补丁一起）：内核发布的模式与 macOS 路径发布的
+**键集合与颜色模式的数值逐项一致** ⇒ 抄错键或抄错数字会在本机被挡住，不必装机才发现。
+
+### 41.3 交付
+
+| 东西 | 值 |
+|---|---|
+| 版本 | 0.9-64-gDUO / 243 |
+| APK | `IDuo-v0.8-b94.apk` |
+| 补丁 | `idroid-duo-v0.9-min-b94.patch` |
+| 签名 | 与 b72–b93 相同（SHA-256 `dc07d8cc…7839`）⇒ `adb install -r` 覆盖 |
+
+★ 只改内核 ⇒ **不用重装固件**。
+★ 装机后要回答：`all of it:` 里有没有 ColorElements/TimingElements、`its mode:` 说了什么、
+有没有 `the mode X, Y is set`、**`frames:` 每秒那行的 N**、访客 surface 是 552 还是 BGRA8、**屏幕截图**。
