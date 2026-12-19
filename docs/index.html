@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b90</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b91</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -33,73 +33,76 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b90</h1>
-<p class="sub"><b>GPU 路线：把访客的「深帧缓冲」这条路关掉。</b>
-b89 的改动生效了——平台这次给的是<b>线性</b>的窗口（格式 1）——但访客自己的 drawable
-仍然是 <b>10bit 双平面</b>（Metal 的 550），拷贝照旧被拒。
-b90 查清了深帧缓冲的来由，并关掉它。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b91</h1>
+<p class="sub"><b>GPU 路线：深帧缓冲已经拆掉了，现在差最后一段。</b>
+b90 把显示的多平面关掉，访客不再用 10bit 双平面——<b>拷贝不再被拒</b>（日志里那条拒绝 0 行）。
+但帧仍到不了屏幕：访客的帧缓冲是 16bit float 而不是 8bit BGRA，而内核的换帧校验只认 8bit。
+b91 让偏好真正落到访客读的地方，并把校验的判定打进日志。</p>
 
-<div class="ok"><b>与 b72–b89 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b90.apk</code><br>
-<b>不用重装固件</b>（b90 只改内核与 app）。</div>
+<div class="ok"><b>与 b72–b90 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b91.apk</code><br>
+<b>不用重装固件</b>（b91 只改内核、app 与 fwprep）。</div>
 
-<h2>b89 的日志：一半成功</h2>
-<pre>the display: an image reader of 1878 x 2670, usage 0x103   ← 新分支生效
-the display: the window: 1878 x 2670, its buffers' format 1 ← 平台给了线性缓冲
-copyFromBuffer…: refused it (a two-plane texture's TexelPitch is not built)
-  … into a texture of format 550 1878x2670x1, … surface-image  ← 访客那侧没变</pre>
+<h2>b90 的日志：深帧缓冲拆掉了</h2>
+<pre>surface 1: block 0x8450000 in place, 39216 KiB      ← 8 字节/像素（原来 24,704 KiB）
+rt-diag imageblock first: formats [552, 115, 55, …] ← 552，不再是 550
+（整份日志里 two-plane 拒绝 0 行）</pre>
 <ul>
-<li><b>宿主窗口的格式不决定访客 drawable 的格式</b>：访客的 drawable 是<b>它自己要的</b>
-    （<code>IOSurfacePixelFormat</code>），550 = <code>MTLPixelFormatRGB10A8_2P_XR10</code>（10bit，alpha 单独一个平面）。</li>
-<li>我们自己的注释写明了来由：显示有 <b>extended colour</b> 时，Core Animation 就合成进<b>深帧缓冲</b>；
-    窗口服务器的显示标志 <b>bit 3 = extended colours</b>，<b>它同时决定帧缓冲的格式</b>。</li>
-<li><b>偏好那条路已经排除</b>：<code>fwprep: data took 195ms</code> ⇒ <code>CAEnableDeepFramebuffer=false</code> 早就写进去了，
-    帧缓冲仍是深的。</li>
+<li>访客确实在画（<b>2 render pass / 4 draw</b>），但<b>一帧也没到 app</b>：宿主侧的 <code>present()</code> 一次没被调用。</li>
+<li>⇒ <b>访客从不请求 present</b>：内核的换帧校验（<code>kernel/iokit.cpp</code> 的 <code>present()</code>）
+    只认 <b>4 字节/元素</b>（BGRA8）或特判的 <code>'RGhA'</code>；不合格就把这次 swap 丢掉，
+    而原因在默认关着的日志里，我们一直看不到。</li>
+<li><b>SIGSEGV/SIGILL = 0</b>（b88 起的那 2 次 SIGILL 没了）。</li>
 </ul>
 
-<h2>关于「Duo 支持内外屏」</h2>
-<p>这一轮<b>第一次出现两个访客 surface</b>（550 与 554），另有 8bit 的 BGRA8 imageblock。
-Duo 是折叠屏，我们只发布<b>一块</b>面板给访客（1878×2670 = 内屏），
-而固件自己的设备树可能带着<b>两个显示节点</b>——内核原样发布设备树，访客也许同时看到内外屏，
-深帧缓冲是<b>内屏</b>那条的性质。</p>
-<p>⇒ b90 先把这件事<b>问清楚</b>：内核开机时说明<b>显示节点有几个</b>、每个<b>自己关于颜色/格式说了什么</b>，
-app 同时报告偏好文件的真实状态。</p>
+<h2>b90 的诊断把问题钉死了</h2>
+<pre>ikernel: the display: 1 display node(s)          ← 访客只有一块屏
+ikernel: the display disp0: IOMFBNumLayers=MaxNumLayers=1, FullFrameRequired=true,
+         IOMFBRGBMultiPlaneSupportKey=false
+iDroid: the framebuffer's depth: the managed preference: 419 bytes, a binary plist, it has the key
+iDroid: the framebuffer's depth: the user's own global preferences: 229 bytes, a binary plist, no key</pre>
+<ul>
+<li>⇒ <b>「Duo 的内外屏」不是黑屏的原因</b>：访客只拿到一个显示节点（<code>disp0</code>，单层整帧）。</li>
+<li>⇒ <b>偏好没生效</b>：Core Animation 先看<b>访客用户自己的全局偏好</b>，那里<b>没有</b>
+    <code>CAEnableDeepFramebuffer</code>；managed 的那份虽有，它不看。</li>
+<li>⇒ 显示的 extended colour 仍让 CA 要「深」的帧缓冲（现在深成了 16bit float，而不是 8bit BGRA）。</li>
+</ul>
 
-<h2>b90 改了什么</h2>
+<h2>b91 改了什么</h2>
 <ol>
-<li><b>内核</b>：非 Mac 设备一律把显示节点的 <code>IOMFBRGBMultiPlaneSupportKey</code> 置 false
-    （原来只有 Mac 分支设过 true，iOS 设备沿用固件自己的值 ⇒ 折叠屏内屏的 extended colour
-    把访客推进深帧缓冲）。</li>
-<li><b>内核</b>：开机时说一次——几个显示节点、每个显示节点关于颜色/格式的话。</li>
-<li><b>app</b>：开机时报告偏好文件在不在、是 binary 还是 text、有没有那个键，以及访客用户自己的全局偏好在不在。</li>
+<li><b>fwprep</b>：偏好写进<b>两个</b>地方（managed 的那份 ＋ <b>访客用户自己的全局偏好</b>），
+    文件先读（binary plist）、<b>保留其它键</b>，只把 <code>CAEnableDeepFramebuffer</code> 与
+    <code>CADeviceUseCIF10</code> 置 false，并把它原来是什么打进日志。</li>
+<li><b>内核</b>：每个新 surface 的 swap 说一次<b>布局与判定</b>
+    （<code>the layout is fine</code> / <code>the swap is dropped</code>），不受日志掩码限制。</li>
 </ol>
 
 <h2>装机后请回答六件事</h2>
 <ol>
 <li><b>屏幕有画面了没有？</b></li>
 <li>logcat 里有没有 <code>display link: frame N</code>？</li>
+<li>gpu-host.log 里有没有 <code>the display: N frames to the app</code>？</li>
+<li><b>ikernel.log 里 <code>the framebuffer: swap N surface M: …</code> 那行</b>：格式、字节/元素、平面数多少？判定是 fine 还是 dropped？</li>
+<li><b>fwprep.log 里 <code>fwprep: the framebuffer's depth: …</code> 那两行</b>：两个偏好文件原来各是什么？</li>
 <li>还有没有 <code>refused it (a two-plane texture's TexelPitch is not built)</code>？</li>
-<li><b>ikernel.log 里 <code>ikernel: the display: N display node(s)</code> 的 N 是几？</b>（N &gt; 1 就是固件带着内外屏两个显示节点）</li>
-<li><b>ikernel.log 里 <code>ikernel: the display &lt;名字&gt;: …</code> 说了什么？</b></li>
-<li>logcat 里 <code>the framebuffer's depth: …</code> 说了什么？</li>
 </ol>
 
 <h2>离线验收（全过）</h2>
-<pre>版本 0.9-60-gDUO / 239        签名与 b72–b89 相同（SHA-256 dc07d8cc…7839）
-APK 26,958,046 B              md5 91918e7219b43008852197d205851dd0
-libgpuhost.so 是我们的（539,832 B）   libreims_vgpu.so 是官方 v0.9 的
+<pre>版本 0.9-61-gDUO / 240        签名与 b72–b90 相同（SHA-256 dc07d8cc…7839）
+libgpuhost.so 是我们的          libreims_vgpu.so / Metal bundle 是官方 v0.9 的
 宿主的 usage 仍是 0x103（0x303 已不在包里）
-内核里有：IOMFBRGBMultiPlaneSupportKey、display node(s)、the display %s: %s
-app 的 dex 里有：the framebuffer's depth、the managed preference、the user's own global preferences</pre>
+内核里有：the framebuffer: swap %u surface %u、the layout is not: the swap is dropped、
+          IOMFBRGBMultiPlaneSupportKey、display node(s)
+fwprep 里有：the framebuffer's depth、mobile/Library/Preferences/.GlobalPreferences.plist、CADeviceUseCIF10</pre>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b90）</span></a>
-  <a href="IDuo-v0.8-b90.apk"><b>IDuo-v0.8-b90.apk</b><span>APK · 0.9-60-gDUO / 239 · 与 b72–b89 同签名</span></a>
-  <a href="IDuo-v0.8-b89.apk"><b>IDuo-v0.8-b89.apk</b><span>上一版（b89）· 0.9-59-gDUO / 238 · 同签名</span></a>
-  <a href="交接_b90.md"><b>交接_b90.md</b><span>这一版：深帧缓冲的来由、多平面、内外屏、验收</span></a>
-  <a href="交接_b89.md"><b>交接_b89.md</b><span>上一版：窗口格式 1 生效，访客那侧仍是 550</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 36/37 节 = 这两轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b90.patch"><b>idroid-duo-v0.9-min-b90.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b91）</span></a>
+  <a href="IDuo-v0.8-b91.apk"><b>IDuo-v0.8-b91.apk</b><span>APK · 0.9-61-gDUO / 240 · 与 b72–b90 同签名</span></a>
+  <a href="IDuo-v0.8-b90.apk"><b>IDuo-v0.8-b90.apk</b><span>上一版（b90）· 0.9-60-gDUO / 239 · 同签名</span></a>
+  <a href="交接_b91.md"><b>交接_b91.md</b><span>这一版：深帧缓冲拆掉了、偏好的位置、换帧校验</span></a>
+  <a href="交接_b90.md"><b>交接_b90.md</b><span>上一版：多平面关掉、显示节点的话、偏好的真实状态</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 37/38 节 = 这两轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b91.patch"><b>idroid-duo-v0.9-min-b91.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>
   <a href="triage.sh"><b>triage.sh</b><span>日志包自检：包里有什么、关键行在哪</span></a>

@@ -4594,3 +4594,54 @@ Duo 是折叠屏（固件支持内外屏），我们只发布**一块**面板（
 ★ 装机后要回答：屏幕有没有画面、有没有 `display link: frame N`、还有没有 `two-plane` 那条拒绝、
 **`ikernel: the display: N display node(s)` 的 N 是几**、那个显示节点关于颜色/格式说了什么、
 以及 `the framebuffer's depth: …` 的内容。
+
+## 38. b91：偏好写进访客用户自己的全局偏好，换帧的布局说进日志（2026-12-19）
+
+### 38.1 b90 的日志：深帧缓冲那条路走通了
+
+```
+surface 1: block 0x8450000 in place, 39216 KiB        ← 8 字节/像素（原来 24,704 KiB，5 字节/像素）
+rt-diag imageblock first: formats [552, 115, 55, …]   ← 552，不再是 550
+```
+
+- **`two-plane` 拒绝整份日志 0 行**（之前每轮都有）⇒ b90 关掉多平面**生效**：
+  CA 不再用 10bit 双平面，改用线性的 16bit float。
+- 访客确实在画（2 render pass / 4 draw），但**一帧也没到 app**：宿主侧 `present()` 一次没被调用。
+- SIGSEGV/SIGILL = 0（b88 起的 2 次 SIGILL 没了）；`brk 0x187e07b44` 仍在。
+
+### 38.2 b90 的诊断把问题钉死
+
+- `ikernel: the display: 1 display node(s)` ⇒ **访客只有一块屏** ⇒ 折叠屏的内外屏**不是**黑屏的原因。
+- `disp0: IOMFBNumLayers=MaxNumLayers=1, FullFrameRequired=true, IOMFBRGBMultiPlaneSupportKey=false`。
+- `the managed preference: 419 bytes, a binary plist, it has the key` ＋
+  `the user's own global preferences: 229 bytes, a binary plist, no key`
+  ⇒ **CA 先看用户自己的那份，那里没有 `CAEnableDeepFramebuffer`** ⇒ 偏好没生效
+  ⇒ 显示的 extended colour 仍让 CA 要一个「深」的帧缓冲（现在深成了 16bit float）。
+
+### 38.3 帧到不了 app 的真因：内核的换帧布局校验
+
+`kernel/iokit.cpp` 的 `present()` 只认两种布局：4 字节/元素（BGRA8）或我们特判的
+`'RGhA'`（0x52476841，8 字节）。不合格 ⇒ **这次 swap 被丢掉**（`ILOG(kMissing, …)`，
+missing 这一类的日志默认关着 ⇒ 一直看不到原因）⇒ 根本不会去 `gpu::present_surface()`
+⇒ 宿主永远收不到 present ⇒ 一帧不上屏。
+
+### 38.4 b91 改的
+
+- **fwprep**：偏好写进**两个**地方（managed 的那份 ＋ **访客用户自己的全局偏好**），
+  文件先读（binary plist）、保留其它键，只把 `CAEnableDeepFramebuffer` 与 `CADeviceUseCIF10`
+  置 false，并把它原来是什么打进日志。
+- **内核**：每个新 surface 的 swap 说一次**布局与判定**（不受日志掩码限制）。
+
+### 38.5 交付
+
+| 东西 | 值 |
+|---|---|
+| 版本 | 0.9-61-gDUO / 240 |
+| APK | `IDuo-v0.8-b91.apk` |
+| 补丁 | `idroid-duo-v0.9-min-b91.patch` |
+| 提交 | `e17faba`（fwprep：偏好写进用户自己的全局偏好）、`81e101c`（内核：换帧的布局与判定） |
+| 签名 | 与 b72–b90 相同（SHA-256 `dc07d8cc…7839`）⇒ `adb install -r` 覆盖 |
+
+★ 只改内核/app/fwprep ⇒ **不用重装固件**。
+★ 装机后要回答：屏幕有没有画面、有没有 `display link: frame N`、有没有 `frames to the app`、
+**`the framebuffer: swap N surface M: …` 的布局与判定**、以及 fwprep 那两行偏好原来是什么。
