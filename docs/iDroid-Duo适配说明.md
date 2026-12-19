@@ -4645,3 +4645,45 @@ missing 这一类的日志默认关着 ⇒ 一直看不到原因）⇒ 根本不
 ★ 只改内核/app/fwprep ⇒ **不用重装固件**。
 ★ 装机后要回答：屏幕有没有画面、有没有 `display link: frame N`、有没有 `frames to the app`、
 **`the framebuffer: swap N surface M: …` 的布局与判定**、以及 fwprep 那两行偏好原来是什么。
+
+## 39. b92：帧缓冲按形状认，偏好每次开机都写（2026-12-19）
+
+### 39.1 b91 的日志：换帧被丢的原因
+
+```
+ikernel: the framebuffer: swap 1 surface 1: 1878x2670, 8 byte(s) an element, 0 plane(s),
+  format 0x77343061, a row of 15040 bytes, 40157184 bytes in all: the layout is not: the swap is dropped
+```
+
+- 访客**确实 swap 了**（swap 1、2、3…，两个 surface）⇒ 它是活的，只是每次都被内核丢掉。
+- 访客的帧缓冲：1878×2670、**8 字节/元素、0 平面、格式 0x77343061**（一行 15,040 字节）。
+- 内核只认 4 字节/元素（BGRA8）或 `'RGhA'`(0x52476841) ⇒ 8 字节的这个被判不合格 ⇒
+  **swap 被丢 ⇒ 从不 present ⇒ 一帧不上屏**。这就是最后一段路。
+- 0x77343061（"w40a"）在我们树与 reims-vgpu 源码里都没有：它是 iOS 27 固件那个扩展色的
+  64 位浮点帧缓冲。
+
+### 39.2 偏好的改动没执行
+
+`fwprep data` **只在装固件时跑**（app 每次开机跑的是 `fwprep job`）⇒ b91 写在 data 里的偏好改动
+一次都没执行（fwprep.log 与上一轮逐字相同）；访客用户自己的全局偏好里仍没有那个键
+⇒ CA 仍要「深」的帧缓冲（16bit float）。
+
+### 39.3 b92 改的
+
+- **内核**：帧缓冲的布局**按形状**认（8 字节/元素、0 平面 ⇒ 16bit 浮点那张），
+  不按 fourcc 认 ⇒ swap 不再被丢。
+- **fwprep**：偏好在 `job` 里**每次开机**都写（managed 的那份 ＋ 访客用户自己的全局偏好，
+  文件先读、保留其它键）⇒ 访客的帧缓冲会变成 8bit BGRA。
+
+### 39.4 交付
+
+| 东西 | 值 |
+|---|---|
+| 版本 | 0.9-62-gDUO / 241 |
+| APK | `IDuo-v0.8-b92.apk` |
+| 补丁 | `idroid-duo-v0.9-min-b92.patch` |
+| 签名 | 与 b72–b91 相同（SHA-256 `dc07d8cc…7839`）⇒ `adb install -r` 覆盖 |
+
+★ 只改内核/fwprep ⇒ **不用重装固件**。
+★ 装机后要回答：屏幕有没有画面、有没有 `display link: frame N`、有没有 `frames to the app`、
+**swap 那行的判定是 fine 还是 dropped**、**fwprep-job.log 里有没有偏好的那两行**。
