@@ -4687,3 +4687,79 @@ ikernel: the framebuffer: swap 1 surface 1: 1878x2670, 8 byte(s) an element, 0 p
 ★ 只改内核/fwprep ⇒ **不用重装固件**。
 ★ 装机后要回答：屏幕有没有画面、有没有 `display link: frame N`、有没有 `frames to the app`、
 **swap 那行的判定是 fine 还是 dropped**、**fwprep-job.log 里有没有偏好的那两行**。
+
+## 40. b93：帧率卡在哪——把访客的扩展色彩关掉，并给它自己的 swap 节奏（2026-12-19）
+
+### 40.1 b92 的日志：帧真的上了屏
+
+```
+ikernel: the framebuffer: swap 1 surface 1: 1878x2670, 8 byte(s) an element, 0 plane(s),
+  format 0x77343061, a row of 15040 bytes, 40157184 bytes in all: the layout is fine
+gpu-host: the display: 2 frames to the app in 4.03 s (3 presents asked, 1 released, 0 dropped,
+  0 waits for release, 1 held; dropped: 0 no link, 0 no layer, 0 hidden, 0 no buffer, 0 no id,
+  0 not sent, 0 no image)
+```
+
+- swap 的判定从 `the swap is dropped` 变成 **`the layout is fine`**（b92 按形状认帧缓冲的结果）。
+- 宿主开始数帧：**`N frames to the app`**；用户看到**苹果 logo**。
+- 但访客的帧缓冲**仍是 8 字节/元素、格式 0x77343061 ⇒ 40,157,184 字节（40 MB）一帧**。
+
+### 40.2 帧率的三条读数（全部来自 pkg93 的 gpu-host.log，同一条时间线）
+
+| 读数 | 值 | 含义 |
+|---|---|---|
+| `the GPU: … 2 command buffers in 4.03 s, 2.5 ms of the GPU's time` | 0.4–2.5 ms/帧 | **GPU 算力不是瓶颈** |
+| `calls: … 4/0x105:19x567.4ms` | ≈30 ms/次 present（0x105 = present） | 搬一帧 30 ms |
+| `the frame hint: 2 frames in 3.92 s took 30.5 ms from swap to picture` | 中位 30.5 ms | swap → 画面 |
+
+⇒ 一帧的 30 ms 里绝大部分是**搬 39 MB 的浮点帧缓冲**（≈1.3 GB/s，与手机 CPU 拷贝的量级一致）。
+⇒ 访客若用 **8bit（4 字节/像素，10 MB）**，同样的活约 **8 ms** ⇒ **理论上快约 4 倍**。
+
+★ **格式不能由我们替访客改**：访客给的是 float 数据，改 fourcc 只会花屏
+（`IOSurfacePixelFormat` 是访客自己给的，见 `kernel/iokit.cpp:2928`）⇒ 必须让**访客自己**选 8bit。
+
+### 40.3 为什么不是那个偏好
+
+`CAEnableDeepFramebuffer=false` 已经在**两个偏好域**（managed 那份 ＋ 访客用户自己的全局偏好）
+每次开机写进去了（b92 的 fwprep `job`），**CA 仍然用 float 帧缓冲**
+⇒ **那个偏好不是决定点**（或 CA 不读它）。b93 换一条路：**显示的色彩状态**。
+
+依据是我们自己记下的那条因果链（`tools/fwprep/cache.go` 里 QuartzCore 那条补丁的注释）：
+
+> 窗口服务器告诉 app 的显示信息里，flags 的 **bit 3 = "extended colours"**；
+> **CA 偏好要 8bit 时这个位是关的**，因为它**同时决定帧缓冲的格式**。
+> 我们自己的补丁让**发给 app 的那份**保留这个位（app 才有 P3 资源），
+> **窗口服务器自己那份**（合成时用的）不带。
+
+⇒ 那「窗口服务器自己那份」的源头就在**显示节点的属性**里 ⇒ b93 在那儿找，并把它关掉。
+
+### 40.4 b93 改的
+
+1. **内核（`kernel/iokit.cpp`）**：显示节点**与它的模式**的属性**全部**打进日志
+   （`all of it: %s` / `its mode: %s`，值最多 800 字节，字典递归两层，浮点按小数打印）。
+   ——第一次能看见访客到底被喂了哪些显示属性。
+2. **内核**：名字里含 `PixelFormat` 的**数值**属性 ⇒ 换成 8bit 的 `'BGRA'`(0x42475241)，打印改前改后。
+3. **内核**：**扩展色彩关掉**
+   - 布尔属性：名字含 `Extended` 且含 `Color`/`Colour` ⇒ 置 false；
+   - 数值属性：名字含 `Flag` ⇒ 清 **bit 3**（0x8）；
+   - 每一处改动都打印「改前 → 改后」。
+4. **app（`app/src/dev/idroid/panel/Kernel.java`）**：给内核加 `--log frames`
+   ⇒ 每秒一行 `frames: N swaps in M ms; behind others X ms, for the picture Y ms each (longest Z);…`
+   ⇒ **访客自己的 swap 节奏**（屏幕流畅度的上限）第一次有直接读数。
+
+### 40.5 交付
+
+| 东西 | 值 |
+|---|---|
+| 版本 | 0.9-63-gDUO / 242 |
+| APK | `IDuo-v0.8-b93.apk` |
+| 补丁 | `idroid-duo-v0.9-min-b93.patch` |
+| 签名 | 与 b72–b92 相同（SHA-256 `dc07d8cc…7839`）⇒ `adb install -r` 覆盖 |
+
+★ 只改内核/app ⇒ **不用重装固件**。
+★ 装机后要回答：屏幕有没有画面、`display link: frame N` 的 N、`frames to the app` 的 N、
+**`all of it:` 里有没有 PixelFormat / Flag / Extended / Colour 这些键**、
+**有没有「我们真的改了什么」的行**、**`frames:` 每秒那行的 N**、访客 surface 还是 552 还是 BGRA8。
+
+★ **若 `all of it:` 里根本没有这些键** ⇒ 「显示属性」这条路没有决定点，
+下一轮转向**访客里选帧缓冲格式的那段代码**与 **CA 读偏好的地方**。
