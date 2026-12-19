@@ -68,7 +68,7 @@ final class FirmwareBackup {
         List<File> files = have(c);
         if (files.isEmpty()) throw new IOException("the app has no firmware for " + d.name);
         ContentResolver r = c.getContentResolver();
-        Uri dir = mkdir(r, tree, folder(d));
+        Uri dir = mkdir(r, tree, dirOf(r, tree), folder(d));
         for (File f : files) copy(f, r.openOutputStream(create(r, dir, f.getName()), "wt"));
         write(r, create(r, dir, NOTE), note(d, files).getBytes(StandardCharsets.UTF_8));
         return dir.toString();
@@ -80,8 +80,10 @@ final class FirmwareBackup {
      */
     static int restore(Context c, Device d, Uri tree) throws IOException {
         ContentResolver r = c.getContentResolver();
-        Uri dir = find(r, tree, folder(d));
-        if (dir == null) dir = tree;  // the files may be in the directory itself
+        Uri picked = dirOf(r, tree);
+        Uri dir = find(r, tree, picked, folder(d));
+        if (dir == null) dir = picked;  // the files may be in the directory itself
+        if (dir == null) throw new IOException("that folder cannot be read");
         Map<String, Uri> there = children(r, tree, dir);
         File to = FirmwareDownload.dir(c);
         if (!to.exists() && !to.mkdirs()) throw new IOException("cannot make " + to);
@@ -121,6 +123,43 @@ final class FirmwareBackup {
         return id == null ? "" : id;
     }
 
+    /**
+     * The directory the files go in. The tree a picker gives names a document, and some pickers
+     * name one that is not a directory (the last one that was used, say), so the directory is
+     * looked for: the named document when it is one, else its parent.
+     */
+    private static Uri dirOf(ContentResolver r, Uri tree) {
+        String id = docId(tree);
+        if (id.isEmpty()) return null;
+        Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree, id);
+        if (isDirectory(r, doc)) return doc;
+        String parent = parentId(DocumentsContract.getDocumentId(doc));
+        if (parent == null || parent.equals(id)) return null;
+        Uri up = DocumentsContract.buildDocumentUriUsingTree(tree, parent);
+        return isDirectory(r, up) ? up : null;
+    }
+
+    /** The document's parent: "primary:Download/sub" is in "primary:Download". */
+    private static String parentId(String id) {
+        if (id == null) return null;
+        int colon = id.indexOf(':');
+        int slash = id.indexOf('/', colon + 1);
+        if (slash < 0) return null;
+        return id.substring(0, slash);
+    }
+
+    /** Whether a document is a directory. */
+    private static boolean isDirectory(ContentResolver r, Uri doc) {
+        try (Cursor c = r.query(doc, new String[] {DocumentsContract.Document.COLUMN_MIME_TYPE},
+                null, null, null)) {
+            if (c == null || !c.moveToFirst()) return false;
+            String mime = c.getString(0);
+            return mime != null && mime.contains("directory");
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     private static Uri parent(Uri tree) {
         return DocumentsContract.buildDocumentUriUsingTree(tree, docId(tree));
     }
@@ -128,7 +167,13 @@ final class FirmwareBackup {
     /** The children of a document in the tree, by name. */
     private static Map<String, Uri> children(ContentResolver r, Uri tree, Uri parent) {
         Map<String, Uri> out = new HashMap<>();
-        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId(tree));
+        String id = docId(tree);
+        try {
+            id = DocumentsContract.getDocumentId(parent);
+        } catch (RuntimeException e) {
+            // the tree's own id
+        }
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id);
         try (Cursor c = r.query(children, new String[] {
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null)) {
@@ -143,17 +188,19 @@ final class FirmwareBackup {
         return out;
     }
 
-    /** The child of the tree's root with that name, or null. */
-    private static Uri find(ContentResolver r, Uri tree, String name) {
-        Map<String, Uri> there = children(r, tree, tree);
+    /** The child of the directory with that name, or null. */
+    private static Uri find(ContentResolver r, Uri tree, Uri dir, String name) {
+        if (dir == null) return null;
+        Map<String, Uri> there = children(r, tree, dir);
         return there.get(name);
     }
 
-    /** A new document in the tree's root, or the one already there. */
-    private static Uri mkdir(ContentResolver r, Uri tree, String name) throws IOException {
-        Uri there = find(r, tree, name);
+    /** A new document in the directory, or the one already there. */
+    private static Uri mkdir(ContentResolver r, Uri tree, Uri dir, String name) throws IOException {
+        if (dir == null) throw new IOException("that folder cannot be written to");
+        Uri there = find(r, tree, dir, name);
         if (there != null) return there;
-        return create(r, parent(tree), name);
+        return create(r, dir, name);
     }
 
     /** A new document in a parent, with the name given. */

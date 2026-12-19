@@ -169,9 +169,13 @@ public final class SettingsActivity extends Activity {
                     int n = FirmwareBackup.restore(this, d, tree);
                     say = getString(R.string.settings_firmware_restore_done, n);
                 }
-            } catch (java.io.IOException e) {
+            } catch (Throwable e) {
+                // Nothing here may take the app down: the picker and the storage's provider
+                // can fail in their own ways.
                 android.util.Log.w("iDroid", "the firmware's copy failed", e);
-                say = getString(R.string.settings_firmware_backup_failed, String.valueOf(e.getMessage()));
+                String why = e.getMessage();
+                say = getString(R.string.settings_firmware_backup_failed,
+                        why != null && !why.isEmpty() ? why : e.getClass().getSimpleName());
             }
             final String said = say;
             runOnUiThread(() -> android.widget.Toast.makeText(this, said, android.widget.Toast.LENGTH_LONG).show());
