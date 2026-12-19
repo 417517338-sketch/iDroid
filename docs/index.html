@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b87</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b88</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -33,95 +33,71 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b87</h1>
-<p class="sub"><b>b86 打上了补丁、访客到了 iOS 桌面，但屏幕全黑。</b>
-b86 的日志把范围缩到了一件事：<b>访客画出来的帧，一帧也没到宿主的屏幕上</b>。
-b87 把这条路上还能自己修的三处一起修掉，并把每一处都改成<b>会说话</b>的（日志能直接回答下一轮的问题）。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b88</h1>
+<p class="sub"><b>GPU 路线：GPU 宿主自己重编了。</b>
+b87 查清了黑屏的根因——<b>访客的图画进了宿主显示缓冲，但那个缓冲是双平面的厂商布局，
+metal2vulkan 不往这种目标纹理里拷</b>。b88 把显示缓冲换成<b>线性的那一份</b>。</p>
 
-<div class="ok"><b>与 b72–b86 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b87.apk</code><br>
-<b>不用重装固件</b>（b87 只改内核与 app 里的显示链路）。</div>
+<div class="ok"><b>与 b72–b87 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b88.apk</code><br>
+<b>不用重装固件</b>（b88 只改内核、app 与 GPU 宿主）。</div>
 
-<h2>b86 的关键数字（都是日志里数出来的）</h2>
-<table>
-<tr><th></th><th>b86</th></tr>
-<tr><td>SIGSEGV / SIGILL</td><td><b>0 / 0</b>（SpringBoard 不再死于名字表）</td></tr>
-<tr><td>访客</td><td><b>到了桌面</b>：SpringBoard / PosterBoard / 小组件都在跑</td></tr>
-<tr><td>陷阱数</td><td>37,904 → <b>132,687</b>（访客真的在跑代码了）</td></tr>
-<tr><td>送出到屏幕的帧</td><td><b>0</b>（gpu-host.log 里 0 行 <code>the display: N frames to the app</code>）</td></tr>
-<tr><td>访客画的</td><td>backboardd 连上 GPU 宿主：70+45+15+3 次调用，<b>3 render passes, 6 draws</b></td></tr>
-</table>
-
-<h2>★ 帧为什么没到屏幕上（b86 的判读）</h2>
-<p>访客在画，宿主没显示。中间那一次拷贝<b>被 metal2vulkan 拒了</b>：</p>
+<h2>黑屏的根因（b87 的日志，逐字相同地重现了两次）</h2>
 <pre>metal2vulkan-runtime refused it (a two-plane texture's TexelPitch is not built)
-源 1888×2222  →  目标 1878×2670</pre>
-<p>目标尺寸 = 面板尺寸（1878×2670@430ppi，来自 <code>tools/fwprep/identity.go</code> 的 iPhone19,4），
-app 的 <code>--mode</code> 与内核的 panel 同源 ⇒ 两边一致，是访客自己交出来的图只有 <b>2222 行</b>（矮 448 行）。</p>
-
-<h2>内核曾经误判的那件事（b87 改掉）</h2>
-<div class="no"><b>b86 的内核把 x1 当成了「窗口服务器走 CPU」。这是错的。</b><br>
-内核按 <b>iPhone 14</b> 的三个地址去缓存里找字，找不到就判定「不是认识的那一份缓存 ⇒ 走 CPU」，
-于是给<b>每个</b>访客程序塞了 <code>CA_DISABLE_ASYNCHRONOUS=1</code>（ikernel.log 第 12、13642 行）。<br>
-用真缓存字节复核：iPhone 14 的 CPU 渲染器补丁字 <code>0x140DBE09</code> 在 x1 的 QuartzCore 里
-<b>0 次命中</b>；而 <code>tools/fwprep/cache.go</code> 对 x1 是 <code>activePatches = nil</code>
-（整份 no-GPU 补丁集都没打）⇒ <b>x1 本来就在 Metal 上</b>。</div>
-<p>b87：<b>内核不再猜</b>。未知缓存 ⇒ 它的渲染器保持原样，日志改成
-<code>the cache's QuartzCore is not the one known: its renderer is left as it is</code>；
-<code>CA_DISABLE_ASYNCHRONOUS</code> 只由 app 给（app 知道访客是不是在 CPU 上画）。</p>
-
-<h2>b87 改的三件</h2>
-<ol>
-<li><b>内核</b>：未知缓存不再当 CPU 路（删掉 <code>g_cpu_compositor</code> 与内核塞环境变量那段）。</li>
-<li><b>内核</b>：CoreAnimation 给同步请求的<b>五秒预算改成四十秒</b>。
-    chronod 在 libsystem_c 的 <code>abort()</code>（0x187e07b44）上死，就是这个请求超时被放弃。
-    站点在 CA 的 render context（<code>render-context.cpp:1876</code>，请求名 <code>request_synchronize</code>），
-    <b>按形状找，不按地址</b>：</li>
-</ol>
-<pre>0x1843a3928:  mov  w8, #5000     0x52827108   ; 五秒
-              umin w8, w24, w8    0x1ac86f08   ; 取调用方超时与五秒里小的那个
-改后:         mov  w8, #40000    0x52938808   ; 四十秒（编码由 clang 21 判定）</pre>
-<ol start="3">
-<li><b>显示链路</b>：每个丢弃分支都补上<b>计数</b>，并打印缓冲的 format / usage / 行距 / 平面数；
-    app 侧<b>逐帧</b>打「帧号 + 尺寸」，宿主藏图层时也说话。</li>
-</ol>
-
-<h2>离线复核（真缓存字节 + 内核那份代码本身）</h2>
-<pre>单测 13 条全过（tests/host/cabudgettest.cpp）
-
-section __text             addr 0x184261e48 size 0x3fa6d8 -> FOUND
-其余 7 节 -> 无假阳性；sections of code: 8; hits: 1
-site address 0x1843a3928 (expect 0x1843a3928)
-words there: 52827108 1ac86f08 (expect 52827108 1ac86f08)
-after the patch the place is found again: no (the patch took)
-the word there now: 52938808 (expect 52938808)</pre>
-
-<h2>本轮没能修的（说清楚，别白找）</h2>
+a buffer to texture copy of 1878x2222x1 texels ... into a texture of format 550 1878x2670x1, ... surface-image</pre>
 <ul>
-<li><b>双平面缓冲被拒</b>：Mali 上要普通缓冲才不会被拒。这条修在仓库里
-    （<code>gpu/host/display_out.hpp</code>），但 APK 里的 <code>libgpuhost.so</code>
-    是<b>上游预编译件</b>，本轮重建不了 ⇒ 这一版的 APK 里<b>没有</b>这个修复。</li>
-<li><b>访客图 2222 行 vs 面板 2670 行</b>：来源还没定性（访客自己的屏幕尺寸？软件渲染？安全区？）。</li>
-<li><b>chronod 走的就是那处预算</b>：站点已证明是 x1 的 QuartzCore 里<b>唯一</b>的「五秒预算」，
-    但「chronod 那条路就是它」仍是推断。</li>
-<li><b>ExclaveOS cryptex 未装</b>：病根，要重装固件（2.4 GB）。</li>
+<li>目标纹理 = <b>app 的显示缓冲</b>（GPU 宿主用 <code>AImageReader_newWithUsage</code> 建的，usage 带 <code>COMPOSER_OVERLAY</code>）。</li>
+<li><b>format 550 = <code>RGB10A8_2P_XR10</code></b> = 10bit <b>双平面</b>（上游自己的补丁里写明：<i>rt's texture over both planes</i>）。</li>
+<li>⇒ 这块联发科平台对 <code>COMPOSER_OVERLAY</code> 回的是厂商布局的缓冲 ⇒ 拷贝被拒 ⇒ 帧一帧也没到屏幕。</li>
 </ul>
+<p><b>不是「Mali 不支持」</b>：上游明确支持 Mali，并把 MT6995/Mali-G2 Ultra NX 列为测试通过；
+这台设备上 GPU 那一层是通的（16676 次调用、2 个 render pass、4 次 draw、GPU 实跑 9.2 ms、递交到完成 p50 0 ms）。</p>
 
-<h2>装机后请回答三件事</h2>
+<h2>b88 改了什么</h2>
 <ol>
-<li><b>屏幕还有没有画面？</b></li>
-<li>logcat 里有没有 <code>display link: frame N: W x H</code>？</li>
-<li>chronod 还 abort 吗？</li>
+<li><b>GPU 宿主重编</b>（<code>libgpuhost.so</code>）：识别到 Mali 就<b>不要</b> <code>COMPOSER_OVERLAY</code>，
+    改用上游在 Mali 上验证过的那份线性零拷贝缓冲（<code>GPU_FRAMEBUFFER|GPU_SAMPLED_IMAGE|CPU_READ_OFTEN</code> = 0x303）。</li>
+<li>宿主<b>说出 GPU 的名字</b>（平台属性 + 设备信息里的 Vulkan deviceName），识别错了也看得见。</li>
+<li>每个丢弃分支的<b>计数器</b>（b87 就加了，这次进了包）：帧去哪了、丢在哪一步，一目了然。</li>
+<li>app 侧<b>逐帧</b>打「帧号 + 尺寸」。</li>
 </ol>
+<p>★ 上游那套兜底<b>全都够不着 x1</b>（PanVK 专属的缓冲选择、fwprep 按地址注入的补丁、x1 的 CPU 回退字），
+详见 <code>交接_b88.md</code>。</p>
+
+<h2>这一版的 GPU 库换成了 upstream v0.9 的</h2>
+<p>官方 release 的 GPU 库（v0.8 的）<b>比我们的树旧</b>：它缺一个符号，链接不过。
+upstream <b>v0.9</b> 的库与我们的树<b>同一个 pin、同一套补丁</b>（已逐字比对）⇒ ABI 天然匹配。
+所以 b88 = 官方基座换成 v0.9 的 APK（带来它的 GPU 库与 Metal bundle），<b>GPU 宿主用我们的</b>。</p>
+
+<h2>装机后请回答四件事</h2>
+<ol>
+<li><b>屏幕有画面了没有？</b></li>
+<li>logcat 里有没有 <code>display link: frame N: W x H</code>？</li>
+<li>gpu-host.log 里有没有 <code>the display: N frames to the app</code>？</li>
+<li>还有没有 <code>refused it (a two-plane texture's TexelPitch is not built)</code>？</li>
+</ol>
+<p>（第 4 条若还在，说明识别没生效——日志里那行 <code>the platform's own name of the GPU: …</code> 会告诉我们它把 GPU 叫成了什么。）</p>
+
+<h2>离线验收（全过）</h2>
+<pre>版本 0.9-58-gDUO / 237        签名与 b72–b87 相同（SHA-256 dc07d8cc…7839）
+libgpuhost.so 是我们的（539,360 B）      libreims_vgpu.so 是官方 v0.9 的
+宿主导入的每个 rvg_* 在库里都有             Metal bundle 是官方 v0.9 的（wire-version-3）
+
+反汇编（我们编出来的宿主）：
+353a0: ldrb w9, [x19, #0x30]    ; panvk_ 标志
+353a4: mov  w10, #0x900         ; COMPOSER_OVERLAY 那条
+353a8: mov  w11, #0x303         ; 线性零拷贝那条
+353b8: orr  w9, w9, w8          ; panvk_ 或 mali
+     ⇒ Mali 上取 0x303</pre>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b87）</span></a>
-  <a href="IDuo-v0.8-b87.apk"><b>IDuo-v0.8-b87.apk</b><span>APK · 0.9-57-gDUO / 236 · 与 b72–b86 同签名</span></a>
-  <a href="IDuo-v0.8-b86.apk"><b>IDuo-v0.8-b86.apk</b><span>上一版（b86）· 0.9-56-gDUO / 235 · 同签名</span></a>
-  <a href="交接_b87.md"><b>交接_b87.md</b><span>这一版：黑屏的判读、三处改动、离线复核、还没解决的</span></a>
-  <a href="交接_b86.md"><b>交接_b86.md</b><span>上一版：名字表为什么是空的、那三处字</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 33 节 = 这一轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b87.patch"><b>idroid-duo-v0.9-min-b87.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b88）</span></a>
+  <a href="IDuo-v0.8-b88.apk"><b>IDuo-v0.8-b88.apk</b><span>APK · 0.9-58-gDUO / 237 · 与 b72–b87 同签名</span></a>
+  <a href="IDuo-v0.8-b87.apk"><b>IDuo-v0.8-b87.apk</b><span>上一版（b87）· 0.9-57-gDUO / 236 · 同签名</span></a>
+  <a href="交接_b88.md"><b>交接_b88.md</b><span>这一版：根因、重编 GPU 宿主、验收、还没解决的</span></a>
+  <a href="交接_b87.md"><b>交接_b87.md</b><span>上一版：黑屏的判读与上游三套兜底为何够不着 x1</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 34/35 节 = 这两轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b88.patch"><b>idroid-duo-v0.9-min-b88.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>
   <a href="triage.sh"><b>triage.sh</b><span>日志包自检：包里有什么、关键行在哪</span></a>
