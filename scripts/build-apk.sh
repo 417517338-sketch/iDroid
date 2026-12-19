@@ -62,13 +62,21 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
   -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
-# Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
-# host, its library and the library's compile helper, programs named as libraries like
-# ikernel, without their debug information; and iOS's side, the Metal bundle, as assets
-# the app puts into the root (app/src/.../Gpu.java).
-if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.bundle ] || [ -d build/gpu/bundle-mac/reims-graphics.bundle ]; }; then
+# The GPU's host on its own (gpu/host): a change in it is in the package, and the host
+# is the one that asks the platform for the display's buffer. It is built without the iOS
+# SDK (a Mac), so the library and the Metal bundle come from the official release
+# (tools/merge-duo-apk.sh) and only the host is ours.
+if [ -f build/gpu/host/bin/gpu-host ]; then
   STRIP="$(dirname "$CC")/llvm-strip"
   "$STRIP" -o "$O/lib/arm64-v8a/libgpuhost.so" build/gpu/host/bin/gpu-host
+  (cd "$O" && zip -q base.apk lib/arm64-v8a/libgpuhost.so)
+fi
+# The rest of the GPU's path, where it is all built (scripts/build-gpu.sh; gpu/README.md):
+# the host's library and the library's compile helper, programs named as libraries like
+# ikernel, without their debug information; and iOS's side, the Metal bundle, as assets
+# the app puts into the root (app/src/.../Gpu.java).
+if [ -d build/gpu/bundle/reims-graphics.bundle ] || [ -d build/gpu/bundle-mac/reims-graphics.bundle ]; then
+  STRIP="$(dirname "$CC")/llvm-strip"
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu.so" build/gpu/host/lib/libreims_vgpu.so
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile
   GPU_ASSETS=""
@@ -89,7 +97,7 @@ if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.
     cp -R build/gpu/bundle-mac/reims-graphics.bundle "$O/assets/gpu-mac/"
     GPU_ASSETS="$GPU_ASSETS assets/gpu-mac"
   fi
-  (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
+  (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libreims_vgpu.so \
     lib/arm64-v8a/libreims_vgpu_compile.so $GPU_ASSETS)
   # The Vulkan adapter works with the system driver even in builds without Mesa.
   if [ -f build/gpu/driver/libidroid_vulkan.so ]; then
@@ -100,7 +108,7 @@ if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.
     echo "build-apk.sh: no build/gpu/driver: no Vulkan adapter or bundled Mesa driver"
   fi
 else
-  echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
+  echo "build-apk.sh: no build/gpu/bundle: the GPU's library and the Metal bundle come from the official release"
 fi
 # The firmware's preparation on the device (tools/fwprep, Go with cgo for LZFSE): what the
 # app's first-run guide runs after the download (app/src/.../FirmwareInstall.java).

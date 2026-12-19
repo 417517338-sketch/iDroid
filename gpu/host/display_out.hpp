@@ -104,16 +104,16 @@ class DisplayOut {
     // The device's own driver on a Mali (a MediaTek's, say) is no better: the platform
     // gives such a layer a buffer of the vendor's own layout (in two planes, at times),
     // and the runtime that draws the guest's picture into that buffer cannot copy into
-    // it (its TexelPitch is not built): the screen stays black. A plain buffer is asked
-    // for on that GPU, as the PanVK path already does.
+    // it (its TexelPitch is not built): the screen stays black. The same usage the PanVK
+    // path asks for is asked for on any Mali, then.
     const bool mali = mali_gpu();
-    const uint64_t usage = panvk_
+    const uint64_t usage = (panvk_ || mali)
         ? (AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
-        : mali ? (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
-               : (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
+        : (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
     say_("the display: an image reader of %u x %u, usage %#llx%s", width_, height_,
          (unsigned long long)usage, mali ? " (a plain buffer: the GPU is Mali's)" : "");
+    say_("the display: the platform's own name of the GPU: %s", gpu_name().c_str());
     AImageReader* reader = nullptr;
     media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
                                                       AIMAGE_FORMAT_RGBA_8888, usage, kImages, &reader);
@@ -227,14 +227,36 @@ class DisplayOut {
     return id;
   }
 
-  // Whether the device's GPU is ARM's Mali: such a platform gives a layer that may be
-  // overlaid a buffer of its own layout, and a copy into that buffer is refused.
-  static bool mali_gpu() {
-    static const bool mali = [] {
-      for (const char* key : {"ro.hardware.egl", "ro.hardware.vulkan", "ro.board.platform"}) {
+  // What the platform calls the GPU, and whether that name says it is ARM's Mali:
+  // such a platform gives a layer that may be overlaid a buffer of its own layout (in two
+  // planes, at times), and a copy into that buffer is refused.
+  // The name is in the platform's own properties, and it is said in the log, so that a
+  // name that says nothing of it can be seen and the question asked again.
+  static const std::string& gpu_name() {
+    static const std::string name = [] {
+      std::string out;
+      for (const char* key : {"ro.hardware.egl", "ro.hardware.vulkan", "ro.board.platform",
+                              "ro.hardware", "ro.soc.model", "ro.product.board"}) {
         char value[PROP_VALUE_MAX] = {0};
         __system_property_get(key, value);
-        if (strstr(value, "mali") || strstr(value, "mtk")) return true;
+        if (!value[0]) continue;
+        if (!out.empty()) out += ", ";
+        out += key;
+        out += "=";
+        out += value;
+      }
+      return out;
+    }();
+    return name;
+  }
+
+  static bool mali_gpu() {
+    static const bool mali = [] {
+      for (const char* key : {"ro.hardware.egl", "ro.hardware.vulkan", "ro.board.platform",
+                              "ro.hardware", "ro.soc.model", "ro.product.board"}) {
+        char value[PROP_VALUE_MAX] = {0};
+        __system_property_get(key, value);
+        if (strstr(value, "mali") || strstr(value, "mtk") || strstr(value, "mediatek")) return true;
       }
       return false;
     }();

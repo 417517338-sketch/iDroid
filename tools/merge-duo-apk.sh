@@ -30,7 +30,7 @@ out = sys.argv[2]
 # What this tree builds itself: the kernel, the firmware's preparation and the panel's
 # two pieces. The rest (the GPU's host, its library, the Vulkan driver and its hooks)
 # comes from the official release.
-ours = ("libikernel.so", "libfwprep.so", "libidroidpanel.so", "libidroidrelay.so")
+ours = ("libikernel.so", "libfwprep.so", "libidroidpanel.so", "libidroidrelay.so", "libgpuhost.so")
 n = 0
 for name in z.namelist():
     if name.endswith("/"):

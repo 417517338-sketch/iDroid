@@ -9,7 +9,7 @@ STORED，再交给 zipalign 对齐、apksigner 签名。
 import sys, zipfile
 
 core_path, official_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
-ours_libs = {"libikernel.so", "libfwprep.so", "libidroidpanel.so", "libidroidrelay.so"}
+ours_libs = {"libikernel.so", "libfwprep.so", "libidroidpanel.so", "libidroidrelay.so", "libgpuhost.so"}
 ours_files = {"classes.dex", "resources.arsc", "AndroidManifest.xml"}
 must_store = {"resources.arsc", "AndroidManifest.xml"}
 
