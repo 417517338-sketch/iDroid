@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b94</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b95</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -33,77 +33,78 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b94</h1>
-<p class="sub"><b>找到了病根：这台显示器从来没有报过时序。</b>
-b93 的日志第一次把访客<span>为什么不出帧</span>量了出来：它 137 秒才 swap 一次，
-而等画面只用 2–25 ms ⇒ <b>不是搬帧慢，是访客不画</b>。
-而访客不画的原因，就在 b93 刚打印出来的那行属性里。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b95</h1>
+<p class="sub"><b>病根找到了：你现在跑的根本不是 Duo 的固件。</b>
+b94 的改动生效了（出帧从「137 秒 1 次」变成「10 fps」），但日志包里的
+<code>device.txt</code> 说得很清楚：<b>app 当前选的设备是「手机（iPhone 14）」，装的也是它的固件</b>，
+而屏幕是 Duo 的面板 1878×2670 ⇒ 访客按 iPhone 14 的布局画到更宽的屏幕上 ⇒ <b>看着不像 Duo，滑动也点不到东西</b>。</p>
 
-<div class="ok"><b>与 b72–b93 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b94.apk</code><br>
-<b>不用重装固件</b>（b94 只改内核）。</div>
+<div class="no"><b>不是固件下错了机型。</b>fwprep 装固件时按机型找
+<code>Firmware/all_flash/DeviceTree.&lt;板&gt;.im4p</code>，别的机型没有那个成员 ⇒ 装错机型会<b>直接失败</b>。
+是<b>设备没切到 Duo</b>。</div>
 
-<h2>b93 的日志：显示节点的全部属性</h2>
-<pre>ikernel: the display disp0: all of it: IOClass=IOMobileFramebufferShim, IOProviderClass=AppleARMIODevice,
-  IOUserClientClass=IOMobileFramebufferUserClient, IOMFBDisplayExternal=false,
-  IOMFBNumLayers=MaxNumLayers=1 (0x1), FullFrameRequired=true, IOMFBRGBMultiPlaneSupportKey=false</pre>
+<div class="ok"><b>与 b72–b94 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b95.apk</code><br>
+<b>不用重装固件</b>（b95 只改 app）。</div>
+
+<h2>证据</h2>
+<pre>device.txt 的 files/ 下：
+  没有 device      ← app 没选过设备 ⇒ Device.current() 取默认的「手机」
+  没有 duo/       ← Duo 的固件没装
+  root/           ← 装的是 iPhone14,7 的固件（iOS 27.2.1 / 24B156）
+
+ikernel: the display: the colour mode is published: 8 bits a pixel
+ikernel: the display: the timing is published: 1878 x 2670 at 120 Hz
+ikernel: the display disp0: its mode: … Active=1878, Total=1958, SyncRate=7864320 (120 Hz),
+  VerticalAttributes=Active=2670, Total=2730 …
+
+frames: 14 swaps in 1340 ms   ← b93 是「1 swap in 136892 ms」
+ikernel: touches: 185 moves in 1018 ms   ← 触摸到了内核，访客却不滚</pre>
+
+<h2>该做什么</h2>
+<ol>
+<li><b>设置 → 设备 → 切到「iPhone Duo」</b>（app 会结束当前内核并按新设备重启）。</li>
+<li><b>固件让 app 从 Apple 官方服务器下载</b>：iPhone19,4 / iOS 27.2.1 / 24B91034，<b>13.4 GB</b>
+    （也可以用本地 IPSW 安装，app 支持，但必须是这个机型与版本）。</li>
+<li><b>卸载前先备份</b>：本轮新增的设置页入口（见下）。</li>
+<li>装完开机：布局应该是 iPhone 的了，滑动应该能动了。</li>
+</ol>
+
+<h2>b95 加的：设置页能备份固件了</h2>
 <ul>
-<li><b>没有 TimingElements、没有 ColorElements、没有 DisplayAttributes、没有 IOMFBDisplayRefresh、没有 IOFBTransform。</b></li>
-<li>⇒ b93 的两处改动（PixelFormat→BGRA、关掉扩展色彩）<b>是空操作</b>，没有可改的键 ⇒ 那条路不存在。</li>
-<li>⇒ <code>its mode:</code> 根本没打印 ⇒ 内核里「设置宽高/刷新率/IOFBTransform」那段代码<b>从来没执行过</b>。</li>
+<li><b>「备份固件」</b> ⇒ 打开<b>系统自带的目录选择器</b> ⇒ 把 app 已下载的固件成员复制到
+    <b>你选的目录</b>下的 <code>iDroid-&lt;机型&gt;/</code>，并写一份 <code>firmware-info.txt</code>
+    （机型、版本、build、来源 URL、各文件大小、时间）。</li>
+<li><b>「恢复固件」</b> ⇒ 选那个目录 ⇒ 拷回 app ⇒ <b>之后安装固件不用再下载</b>。</li>
+<li>设备列表每行标出<b>「固件已安装 / 没装」</b>。</li>
+<li>目录由你选 ⇒ 不需要存储权限，也不会被卸载带走。</li>
 </ul>
 
-<h2>访客自己的出帧节奏（b93 新加的 --log frames）</h2>
-<pre>frames: 3 swaps in 5042 ms; ... for the picture 21 ms each (longest 25)
-frames: 1 swaps in 17628 ms; ... for the picture 2 ms each (longest 2)
-frames: 1 swaps in 136892 ms; ... for the picture 10 ms each (longest 10)</pre>
-<p>⇒ <b>访客 137 秒才 swap 一次</b>；<b>等画面只要 2–25 ms</b> ⇒ 瓶颈是访客不画，不是搬帧。<br>
-我们自己的注释早就写着：<i>“The framebuffer here reports no timing, so Core Animation takes its display's
-beat from its default or from an environment variable.”</i> ⇒ 访客拿到的是<b>一台没有时序的显示器</b>。</p>
-
-<h2>b94 改了什么：把它补成一台有模式的显示器</h2>
-<p>照上游 macOS 路径<b>已经有的同一个结构</b>（<code>tools/fwprep/macos.go</code> 里手工造的 disp0 节点）：</p>
-<table>
-<tr><th>新发布的属性</th><th>内容</th><th>为什么</th></tr>
-<tr><td><code>ColorElements</code></td><td><b>Depth = 8</b>、PixelEncoding 0、Colorimetry 1、EOTF 0、DynamicRange 0、Range 0、ID 1、Score 1</td><td><b>8 bit/像素</b> ⇒ 帧缓冲 40 MB → 10 MB ⇒ present 快约 4 倍</td></tr>
-<tr><td><code>TimingElements</code></td><td>Active 1878×2670、Total +80/+60、SyncRate/PreciseSyncRate = 刷新率、ColorModes=[1]、ID 1、IsPreferred</td><td>访客第一次知道<b>屏幕多大、多快</b></td></tr>
-<tr><td>既有代码</td><td>Active/Total、SyncRate、IOFBTransform、IOMFBDisplayRefresh</td><td>之前全被 <code>continue</code> 跳过</td></tr>
-<tr><td>user client selector 0</td><td>把访客选的（颜色 ID, 时序 ID）打出来</td><td>知道它选了哪个（行为不变，仍答成功）</td></tr>
-</table>
-<p>★ 依据：<code>tools/fwprep/macos.go</code> ＋ <code>reims-vgpu/guest/kext/src/RgfxMobileModes.hpp</code>
-（「the framebuffer publishes as its <b>TimingElements and ColorElements</b>, and the mode
-<b>set_digital_out_mode</b> takes by their IDs」）＋ <code>ReimsGraphicsMobile.cpp</code> 的
-<code>set_digital_out_mode()</code>（<b>它同时写下显示的宽高</b>）。<br>
-★ 离线比对脚本 <code>tools/check_modes.py</code>（随补丁一起）：内核发布的模式与 macOS 路径发布的
-<b>键集合与颜色模式的数值逐项一致</b> ⇒ 抄错键或抄错数字在本机就被挡住。</p>
-
-<h2>装机后请回答七件事</h2>
+<h2>装机后请回答五件事</h2>
 <ol>
-<li><b>屏幕现在是什么画面？</b>（截个图；上一轮那张是苹果 logo + 黑屏）</li>
-<li><code>all of it:</code> 里有没有 <b>ColorElements / TimingElements / IOMFBDisplayRefresh / IOFBTransform</b>？</li>
-<li>有没有 <code>the colour mode is published</code> 与 <code>the timing is published</code> 两行？</li>
-<li><code>its mode: …</code> 说了什么？</li>
-<li>有没有 <code>the mode X, Y is set</code>（访客选了哪个颜色/时序 ID）？</li>
-<li><b><code>frames: N swaps in M ms</code> 每秒那行，N 是多少？</b></li>
-<li>访客 surface 还是 <b>552（8 字节）</b>还是变成 <b>BGRA8（4 字节）</b>？</li>
+<li>设置里有没有<b>「备份固件 / 恢复固件」</b>？备份一次，看 <code>/sdcard</code> 下有没有 <code>iDroid-iPhone19_4/</code>。</li>
+<li><b>切到「iPhone Duo」并下载官方固件后</b>，开机：<b>画面还是 iPhone 14 的布局吗？</b></li>
+<li><b>滑动能动了吗？</b></li>
+<li><code>frames: N swaps in M ms</code> 每秒那行的 N 是多少？</li>
+<li>访客 surface 还是 552 还是 BGRA8？</li>
 </ol>
 
 <h2>离线验收（全过）</h2>
-<pre>版本 0.9-64-gDUO / 243        签名与 b72–b93 相同（SHA-256 dc07d8cc…7839）
+<pre>版本 0.9-65-gDUO / 244        签名与 b72–b94 相同（SHA-256 dc07d8cc…7839）
 libgpuhost.so 是我们的          libreims_vgpu.so / Metal bundle 是官方 v0.9 的
 宿主的 usage 仍是 0x103
-内核：颜色模式与时序的发布（三个新字符串）+ b93 的全部字符串
-tools/check_modes.py：内核与 macOS 路径发布的模式逐项一致
+内核：b94 的颜色模式与时序 + b93 的全部字符串
+app：备份/恢复的入口在，SAF 与树文档的调用在
 fwprep：偏好在 job 里每次都写</pre>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b94）</span></a>
-  <a href="IDuo-v0.8-b94.apk"><b>IDuo-v0.8-b94.apk</b><span>APK · 0.9-64-gDUO / 243 · 与 b72–b93 同签名</span></a>
-  <a href="IDuo-v0.8-b93.apk"><b>IDuo-v0.8-b93.apk</b><span>上一版（b93，画面出来的那一版）· 0.9-63-gDUO / 242 · 同签名</span></a>
-  <a href="交接_b94.md"><b>交接_b94.md</b><span>这一版：显示器没有时序、访客不出帧、补上颜色模式与时序</span></a>
-  <a href="交接_b93.md"><b>交接_b93.md</b><span>上一版：显示属性全打出来、--log frames</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 40/41 节 = 这两轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b94.patch"><b>idroid-duo-v0.9-min-b94.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b95）</span></a>
+  <a href="IDuo-v0.8-b95.apk"><b>IDuo-v0.8-b95.apk</b><span>APK · 0.9-65-gDUO / 244 · 与 b72–b94 同签名</span></a>
+  <a href="IDuo-v0.8-b94.apk"><b>IDuo-v0.8-b94.apk</b><span>上一版（b94，发布显示模式与时序）· 0.9-64-gDUO / 243 · 同签名</span></a>
+  <a href="交接_b95.md"><b>交接_b95.md</b><span>这一版：固件是手机的不是 Duo 的、备份/恢复固件</span></a>
+  <a href="交接_b94.md"><b>交接_b94.md</b><span>上一版：显示器没有时序、补上颜色模式与时序</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 41/42 节 = 这两轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b95.patch"><b>idroid-duo-v0.9-min-b95.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="check_modes.py"><b>check_modes.py</b><span>离线比对：内核发布的模式与 macOS 路径是否一致</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>

@@ -4834,3 +4834,73 @@ frames: 1 swaps in 136892 ms; behind others 0 ms, for the picture 10 ms each (lo
 ★ 只改内核 ⇒ **不用重装固件**。
 ★ 装机后要回答：`all of it:` 里有没有 ColorElements/TimingElements、`its mode:` 说了什么、
 有没有 `the mode X, Y is set`、**`frames:` 每秒那行的 N**、访客 surface 是 552 还是 BGRA8、**屏幕截图**。
+
+## 42. b95：访客的固件是**手机（iPhone 14）**的，不是 Duo 的；设置页加固件备份（2026-12-19）
+
+### 42.1 b94 的日志（pkg95）：改动生效
+
+```
+ikernel: the display: the colour mode is published: 8 bits a pixel
+ikernel: the display: the timing is published: 1878 x 2670 at 120 Hz
+ikernel: the display disp0: all of it: …, ColorElements=1 element(s), TimingElements=1 element(s)
+ikernel: the display disp0: its mode: … Active=1878 (0x756), Total=1958, SyncRate=7864320 (0x780000),
+  VerticalAttributes=Active=2670 (0xa6e), Total=2730, …
+```
+
+- 颜色模式与时序**都发布成功**；内核「设置宽高/刷新率/IOFBTransform」那段代码第一次执行。
+
+### 42.2 出帧：链路能跑 60 fps+，但访客大部分时间不画
+
+| | b93 | b95 |
+|---|---|---|
+| 内核 `frames:` | 137 秒 1 次 | **1340 ms 里 14 次（≈10 fps）**、2787 ms 里 12 次（≈4.3 fps） |
+| app 侧 | — | **15:30:20.265/.279/.283 三帧相隔 14 ms 与 4 ms** |
+
+⇒ **搬运与上屏不是瓶颈**；瓶颈是**访客什么时候出帧**（长空档仍有 173 秒）。
+⇒ 访客的帧缓冲**仍是 8 字节/元素、0x77343061（40 MB/帧）** ⇒ **`ColorElements` 的 Depth 8 未被采纳**（这条路不通）。
+⇒ **访客没有调 SetDigitalOutMode**（日志里没有 `the mode X, Y is set`）。
+
+### 42.3 触摸到了内核，访客不滚
+
+```
+ikernel: touches: 185 moves in 1018 ms; … longest gap 200.3 ms
+```
+
+⇒ 注入链路通 ⇒ 访客收到却不滚动。
+
+### 42.4 ★★ 病根：**当前设备是「手机（iPhone 14）」，固件也是它的**
+
+日志包的 `device.txt`：`files/` 下**没有 `device` 文件**（⇒ `Device.current()` 取默认的 PHONE）、
+**没有 `duo/` 目录**、**`root/` 在 `files/` 顶层**（⇒ 装的是 PHONE 的固件）。
+
+⇒ **访客身份 = iPhone 14（iPhone14,7），屏幕 = Duo 的面板 1878×2670**
+⇒ UIKit 按 iPhone 14 的布局画到更宽的屏幕上 ⇒ **「不像 iPhone Duo」**；
+触摸坐标按面板给、按 iPhone 14 解释 ⇒ **滑动点不到东西**。
+
+★ **不是「下错了机型」**：fwprep 按机型找 `Firmware/all_flash/DeviceTree.<板>.im4p`，别的机型没有那个成员
+⇒ 装错机型会直接失败。是**设备没切到 Duo**。
+
+★ 要装的是（`Device.java` 的 `DUO`）：**iPhone19,4**、iOS **27.2.1**（24B91034）、
+**Apple 官方服务器**、**13,445,557,143 字节（13.4 GB）**。
+
+### 42.5 b95 加的（只改 app）
+
+- **设置 →「备份固件」**：用**系统自带的目录选择器**（SAF）选一个目录 ⇒
+  把 app 已下载的固件成员复制到该目录的 `iDroid-<机型>/`，并写 `firmware-info.txt`
+  （机型、版本、build、来源 URL、各文件大小、时间）⇒ **卸载时不会丢**。
+- **设置 →「恢复固件」**：选那个目录 ⇒ 拷回 app 的 `firmware/` ⇒ **之后安装不用下载**。
+- 设备列表每行标出**「固件已安装 / 没装」**。
+- 目录由用户选 ⇒ 无需存储权限，也不会被卸载带走。
+
+### 42.6 交付
+
+| 东西 | 值 |
+|---|---|
+| 版本 | 0.9-65-gDUO / 244 |
+| APK | `IDuo-v0.8-b95.apk` |
+| 补丁 | `idroid-duo-v0.9-min-b95.patch` |
+| 签名 | 与 b72–b94 相同（SHA-256 `dc07d8cc…7839`）⇒ `adb install -r` 覆盖 |
+
+★ 只改 app ⇒ **不用重装固件**。
+★ 接下来：设置里**切到「iPhone Duo」**并让 app 从 Apple 下载 13.4 GB 的固件（**卸载前先备份**），
+然后开机看：布局是不是 iPhone 的了、滑动动不动、`frames:` 每秒多少。
