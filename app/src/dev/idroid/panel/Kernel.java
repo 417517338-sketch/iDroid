@@ -106,6 +106,10 @@ final class Kernel {
         cmd.add(ikernel);
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
+        // The frames: how many swaps the guest made, how long each took and how long it
+        // waited for the display. The guest's own rate is what the screen's smoothness is.
+        cmd.add("--log");
+        cmd.add("frames");
         // The panel and the speaker on sockets in the app's own directory, not TCP ports on
         // 127.0.0.1 that any program on the phone could connect to (#1521) or already hold
         // (#114). --panel-port in ikernel.args opens TCP too, for tools/panel.py.
