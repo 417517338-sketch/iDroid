@@ -153,6 +153,11 @@ enum Device {
         return new Device[] {PHONE, DUO, PAD, MAC, WATCH};
     }
 
+    /** The name of the directory this device's files are in, for the logs: "files" or "duo". */
+    String homeName() {
+        return subdirectory == null ? "files" : subdirectory;
+    }
+
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */
     boolean installed(Context c) {
         File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);

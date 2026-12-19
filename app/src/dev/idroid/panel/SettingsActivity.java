@@ -1619,6 +1619,13 @@ public final class SettingsActivity extends Activity {
                 .append(cpu.emulated == null ? "" : ", in software: " + cpu.emulated).append('\n');
         s.append("- Setup: ").append(Setup.needed(c) ? "not done" : "done")
                 .append(", firmware ").append(Kernel.hasFirmware(c) ? "installed" : "not installed").append('\n');
+        // The guest that is running, and where its files are: the two were confused in a past
+        // report, because the listing of the files said "files/" whatever the device was.
+        Device guest = Device.current(c);
+        String home = guest.homeName().equals("files") ? "files/" : "files/" + guest.homeName() + "/";
+        s.append("- Guest: ").append(guest.name).append(" (").append(guest.model).append(")")
+                .append(", home ").append(home)
+                .append(", firmware ").append(guest.installed(c) ? "installed" : "not installed").append('\n');
         return s.toString();
     }
 

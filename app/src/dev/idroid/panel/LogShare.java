@@ -43,7 +43,7 @@ final class LogShare {
             File home = Kernel.home(c);
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
                     + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
-                    + "\n\n" + listing(home));
+                    + "\n\n" + listing(c, home));
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             // The images the kernel writes out when the guest crashes: their names carry the
             // segment's name ("dyld-TEXT.bin", "dyld-DATA_CONST.bin"), so they are found by
@@ -126,8 +126,12 @@ final class LogShare {
      * and when each file was last written. A log is not always this boot's: gpu-probe.log is
      * written by the first-run guide alone, so after an update it is still the older version's.
      */
-    private static String listing(File home) {
-        StringBuilder s = new StringBuilder("files/:\n");
+    private static String listing(Context c, File home) {
+        // The header says which device's files are listed: the phone's are in files/, the Duo's
+        // in files/duo/, the iPad's in files/pad/ and so on. It said "files/" whatever it was,
+        // which sent a past report the wrong way.
+        String name = Device.current(c).homeName();
+        StringBuilder s = new StringBuilder(name.equals("files") ? "files/:\n" : "files/" + name + "/:\n");
         File[] files = home.listFiles();
         if (files == null) return s.append("  (cannot list)\n").toString();
         Arrays.sort(files);
