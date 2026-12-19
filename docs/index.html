@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b86</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b87</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -14,6 +14,8 @@
   .warn { background: #fff4e5; border: 1px solid #ffcf8a; border-radius: 10px;
           padding: 12px 14px; margin: 16px 0; }
   .ok { background: #eef7ff; border: 1px solid #b9dcff; border-radius: 10px;
+        padding: 12px 14px; margin: 16px 0; }
+  .no { background: #fff0f0; border: 1px solid #f3bcbc; border-radius: 10px;
         padding: 12px 14px; margin: 16px 0; }
   pre { background: #f6f6f8; border: 1px solid #e5e5ea; border-radius: 8px;
         padding: 10px 12px; overflow-x: auto; font-size: 13px; line-height: 1.5; }
@@ -31,63 +33,95 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b86</h1>
-<p class="sub"><b>b85 的补丁没打上</b>：内核在日志里说「不是认识的那一处」——
-Mach-O 里<b>段名是大写、节名是小写</b>（<code>__TEXT</code> 段里的代码那一节叫 <code>__text</code>），
-b85 拿节名去比段名，于是一节也没匹配上、一个字也没改。
-b86 改成<b>按可执行段扫</b>（和 fast-svc 改缓存同一套判据），并用真缓存字节离线复核过。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b87</h1>
+<p class="sub"><b>b86 打上了补丁、访客到了 iOS 桌面，但屏幕全黑。</b>
+b86 的日志把范围缩到了一件事：<b>访客画出来的帧，一帧也没到宿主的屏幕上</b>。
+b87 把这条路上还能自己修的三处一起修掉，并把每一处都改成<b>会说话</b>的（日志能直接回答下一轮的问题）。</p>
 
-<div class="ok"><b>与 b72–b85 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b86.apk</code><br>
-<b>不用重装固件</b>（b86 只改内核）。</div>
+<div class="ok"><b>与 b72–b86 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b87.apk</code><br>
+<b>不用重装固件</b>（b87 只改内核与 app 里的显示链路）。</div>
 
-<h2>这一轮的关键数字</h2>
+<h2>b86 的关键数字（都是日志里数出来的）</h2>
 <table>
-<tr><th></th><th>b84</th><th>b85</th></tr>
-<tr><td>SIGSEGV / SIGILL</td><td>0 / 0</td><td><b>0 / 0</b></td></tr>
-<tr><td>那个补丁</td><td>（没有）</td><td><b>写了，但没打上</b></td></tr>
-<tr><td>SpringBoard</td><td>死于 CASecureIndicatorLayerInvalidName</td><td><b>死于同一句</b></td></tr>
+<tr><th></th><th>b86</th></tr>
+<tr><td>SIGSEGV / SIGILL</td><td><b>0 / 0</b>（SpringBoard 不再死于名字表）</td></tr>
+<tr><td>访客</td><td><b>到了桌面</b>：SpringBoard / PosterBoard / 小组件都在跑</td></tr>
+<tr><td>陷阱数</td><td>37,904 → <b>132,687</b>（访客真的在跑代码了）</td></tr>
+<tr><td>送出到屏幕的帧</td><td><b>0</b>（gpu-host.log 里 0 行 <code>the display: N frames to the app</code>）</td></tr>
+<tr><td>访客画的</td><td>backboardd 连上 GPU 宿主：70+45+15+3 次调用，<b>3 render passes, 6 draws</b></td></tr>
 </table>
 
-<h2>★ 病根（没变）</h2>
-<p>CoreAnimation 判断「Camera」这个名字时，平台给它的<b>名字表是空的</b>——
-表来自 <b>ExclaveOS cryptex</b> 的 secure indicator assets，而我们的根里没有那个 cryptex
-（固件表里 Duo 只有 System 卷 + OS cryptex）。⇒ 每个名字都不合法 ⇒
-SpringBoard 每次启动都死在 <code>'Invalid indicator name Camera'</code>。</p>
-<p>好消息：<b>CA 自带那份名单就在它自己的镜像里</b>（四个 <code>__cfstring</code>，
-相邻的四个：0x1E22588B0 / 8D0 / 8F0 / 990）。</p>
+<h2>★ 帧为什么没到屏幕上（b86 的判读）</h2>
+<p>访客在画，宿主没显示。中间那一次拷贝<b>被 metal2vulkan 拒了</b>：</p>
+<pre>metal2vulkan-runtime refused it (a two-plane texture's TexelPitch is not built)
+源 1888×2222  →  目标 1878×2670</pre>
+<p>目标尺寸 = 面板尺寸（1878×2670@430ppi，来自 <code>tools/fwprep/identity.go</code> 的 iPhone19,4），
+app 的 <code>--mode</code> 与内核的 panel 同源 ⇒ 两边一致，是访客自己交出来的图只有 <b>2222 行</b>（矮 448 行）。</p>
 
-<h2>那三处字（0x1843e517c = QuartzCore + 0x18517c）</h2>
-<pre>改前                          改后
-1400001f  b    &lt;站点+0x7c&gt;    3100041f  cmn  w0, #1        ; 表不认这个名字（-1）？
-12800000  mov  w0, #-1        540003c1  b.ne &lt;站点+0x7c&gt;   ; 认得：它的答案就是类型
-1400001d  b    &lt;站点+0x7c&gt;    14000001  b    &lt;站点+0xc&gt;    ; 不认：去问 CA 自己那份名单</pre>
-<p>语义只变一处：<b>平台表里没有的名字，再去 CA 自己的名单里找一次</b>；两边都没有 ⇒ 照旧抛异常。
-编码由 clang 21 判定（<code>cmn w0,#1</code> = 0x3100041F）。站点<b>按形状找，不按地址</b>。</p>
+<h2>内核曾经误判的那件事（b87 改掉）</h2>
+<div class="no"><b>b86 的内核把 x1 当成了「窗口服务器走 CPU」。这是错的。</b><br>
+内核按 <b>iPhone 14</b> 的三个地址去缓存里找字，找不到就判定「不是认识的那一份缓存 ⇒ 走 CPU」，
+于是给<b>每个</b>访客程序塞了 <code>CA_DISABLE_ASYNCHRONOUS=1</code>（ikernel.log 第 12、13642 行）。<br>
+用真缓存字节复核：iPhone 14 的 CPU 渲染器补丁字 <code>0x140DBE09</code> 在 x1 的 QuartzCore 里
+<b>0 次命中</b>；而 <code>tools/fwprep/cache.go</code> 对 x1 是 <code>activePatches = nil</code>
+（整份 no-GPU 补丁集都没打）⇒ <b>x1 本来就在 Metal 上</b>。</div>
+<p>b87：<b>内核不再猜</b>。未知缓存 ⇒ 它的渲染器保持原样，日志改成
+<code>the cache's QuartzCore is not the one known: its renderer is left as it is</code>；
+<code>CA_DISABLE_ASYNCHRONOUS</code> 只由 app 给（app 知道访客是不是在 CPU 上画）。</p>
 
-<h2>b86 改的</h2>
+<h2>b87 改的三件</h2>
 <ol>
-<li><b>kernel/loader.cpp</b>：按<b>可执行段</b>扫（<code>initprot &amp; 4</code>），不再拿节名比段名；</li>
-<li>映像路径用 <code>strstr</code> 找 <code>QuartzCore.framework/QuartzCore</code>；</li>
-<li>找不到时的日志多带两个数（QuartzCore 找到没有、扫了几节）⇒ 下一轮不用再猜。</li>
+<li><b>内核</b>：未知缓存不再当 CPU 路（删掉 <code>g_cpu_compositor</code> 与内核塞环境变量那段）。</li>
+<li><b>内核</b>：CoreAnimation 给同步请求的<b>五秒预算改成四十秒</b>。
+    chronod 在 libsystem_c 的 <code>abort()</code>（0x187e07b44）上死，就是这个请求超时被放弃。
+    站点在 CA 的 render context（<code>render-context.cpp:1876</code>，请求名 <code>request_synchronize</code>），
+    <b>按形状找，不按地址</b>：</li>
+</ol>
+<pre>0x1843a3928:  mov  w8, #5000     0x52827108   ; 五秒
+              umin w8, w24, w8    0x1ac86f08   ; 取调用方超时与五秒里小的那个
+改后:         mov  w8, #40000    0x52938808   ; 四十秒（编码由 clang 21 判定）</pre>
+<ol start="3">
+<li><b>显示链路</b>：每个丢弃分支都补上<b>计数</b>，并打印缓冲的 format / usage / 行距 / 平面数；
+    app 侧<b>逐帧</b>打「帧号 + 尺寸」，宿主藏图层时也说话。</li>
 </ol>
 
-<h2>离线复核（真缓存字节 + 新逻辑）</h2>
-<pre>section __text  addr 0x184261e48 size 0x3fa6d8 -&gt; FOUND  (site 0x1843e517c)
-其余 7 节 -&gt; 无假阳性；sections of code scanned: 8</pre>
+<h2>离线复核（真缓存字节 + 内核那份代码本身）</h2>
+<pre>单测 13 条全过（tests/host/cabudgettest.cpp）
 
-<h2>下一轮</h2>
-<p>若仍死于同一句异常 ⇒ 那四个名字里其实没有「Camera」，下一步是改<b>抛异常那一处</b>（让 CA 拿着 -1 继续）。
-再往后：<b>x1 缓存的 no-GPU 补丁集</b>，以及<b>把 ExclaveOS cryptex 装进根</b>——那才是病根。</p>
+section __text             addr 0x184261e48 size 0x3fa6d8 -> FOUND
+其余 7 节 -> 无假阳性；sections of code: 8; hits: 1
+site address 0x1843a3928 (expect 0x1843a3928)
+words there: 52827108 1ac86f08 (expect 52827108 1ac86f08)
+after the patch the place is found again: no (the patch took)
+the word there now: 52938808 (expect 52938808)</pre>
+
+<h2>本轮没能修的（说清楚，别白找）</h2>
+<ul>
+<li><b>双平面缓冲被拒</b>：Mali 上要普通缓冲才不会被拒。这条修在仓库里
+    （<code>gpu/host/display_out.hpp</code>），但 APK 里的 <code>libgpuhost.so</code>
+    是<b>上游预编译件</b>，本轮重建不了 ⇒ 这一版的 APK 里<b>没有</b>这个修复。</li>
+<li><b>访客图 2222 行 vs 面板 2670 行</b>：来源还没定性（访客自己的屏幕尺寸？软件渲染？安全区？）。</li>
+<li><b>chronod 走的就是那处预算</b>：站点已证明是 x1 的 QuartzCore 里<b>唯一</b>的「五秒预算」，
+    但「chronod 那条路就是它」仍是推断。</li>
+<li><b>ExclaveOS cryptex 未装</b>：病根，要重装固件（2.4 GB）。</li>
+</ul>
+
+<h2>装机后请回答三件事</h2>
+<ol>
+<li><b>屏幕还有没有画面？</b></li>
+<li>logcat 里有没有 <code>display link: frame N: W x H</code>？</li>
+<li>chronod 还 abort 吗？</li>
+</ol>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b86）</span></a>
-  <a href="IDuo-v0.8-b86.apk"><b>IDuo-v0.8-b86.apk</b><span>APK · 0.9-56-gDUO / 235 · 与 b72–b85 同签名</span></a>
-  <a href="IDuo-v0.8-b85.apk"><b>IDuo-v0.8-b85.apk</b><span>上一版（b85）· 0.9-55-gDUO / 234 · 同签名</span></a>
-  <a href="交接_b86.md"><b>交接_b86.md</b><span>这一版：补丁为什么没打上、段名与节名、离线复核</span></a>
-  <a href="交接_b85.md"><b>交接_b85.md</b><span>上一版：名字表为什么是空的、那三处字</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 31/32 节 = 这两轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b86.patch"><b>idroid-duo-v0.9-min-b86.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b87）</span></a>
+  <a href="IDuo-v0.8-b87.apk"><b>IDuo-v0.8-b87.apk</b><span>APK · 0.9-57-gDUO / 236 · 与 b72–b86 同签名</span></a>
+  <a href="IDuo-v0.8-b86.apk"><b>IDuo-v0.8-b86.apk</b><span>上一版（b86）· 0.9-56-gDUO / 235 · 同签名</span></a>
+  <a href="交接_b87.md"><b>交接_b87.md</b><span>这一版：黑屏的判读、三处改动、离线复核、还没解决的</span></a>
+  <a href="交接_b86.md"><b>交接_b86.md</b><span>上一版：名字表为什么是空的、那三处字</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 33 节 = 这一轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b87.patch"><b>idroid-duo-v0.9-min-b87.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>
   <a href="triage.sh"><b>triage.sh</b><span>日志包自检：包里有什么、关键行在哪</span></a>

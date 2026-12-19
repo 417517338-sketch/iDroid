@@ -4211,3 +4211,124 @@ signal 11 = 0、signal 4 = 0、signal 5 = 8、abort = 3；`Terminating app` 仍�
 ★ 本轮硬指标：**SpringBoard 不再死于 `CASecureIndicatorLayerInvalidName`**。
 ★ 装机后先看日志里有没有这一行（有 ⇒ 补丁打上了）：
 `ikernel: the names of the secure indicators: CA's own list is asked too (at 0x…)`
+## 33. b87：黑屏的判读（帧没到宿主屏幕）与三处修复（2026-12-19）
+
+上一轮：b86（补丁打上了，SpringBoard 不再死，**访客到了 iOS 桌面，但屏幕全黑**）
+
+### 33.1 b86 到底发生了什么（全部来自 `ikernel.log` / `gpu-host.log` / `logcat`）
+
+- **补丁确实打上了**：`ikernel.log` 第 12-13、13642-13673 行。
+- **0 次 SIGSEGV / 0 次 SIGILL**：SpringBoard 不再死于 `CASecureIndicatorLayerInvalidName`。
+- **访客到了桌面**：SpringBoard、PosterBoard、小组件全在跑；陷阱数 37,904 → **132,687**。
+- **屏幕全黑**，并且这一轮只有一个方向：**访客画出来的帧没有到宿主的屏幕上**。
+  - `gpu-host.log` 里 **0 行** `the display: N frames to the app`（这个日志每秒一帧就打一次）⇒ 一帧也没送出去。
+  - 末行是 `the display: the app has no surface`。
+  - `image_available()` 里 5 个丢弃分支**全静默**（没有任何日志能说清是哪一条）。
+- **访客确实在画**：backboardd(25395) 连上 GPU 宿主，70+45+15+3 次调用，`3 render passes, 6 draws`，
+  surface 1/2 各 24,704 KiB；SpringBoard(25380) 是 client 2。
+
+### 33.2 那次拷贝被拒了
+
+```
+metal2vulkan-runtime refused it (a two-plane texture's TexelPitch is not built)
+源 1888×2222   目标 1878×2670
+```
+
+- 目标尺寸 = 面板尺寸：1878×2670@430ppi，来自 `tools/fwprep/identity.go` 的 iPhone19,4；
+  app 的 `--mode` 与内核的 panel 同源 ⇒ 两边一致。
+- **访客自己交出来的图只有 2222 行**（比面板矮 448 行）。来源还没定性（见 33.8）。
+
+### 33.3 证伪的旧结论（不要再去查这几条）
+
+- `ev.idroid.panel: FrameInsert open fail` / `LB: fail to open file/node`：**小米 MIUI 注入到 app 进程里的系统组件**
+  （同 pid、同 tid，日志里还有 MIUIInput / RENDER_TURBO / MIUIAutoUIManagerImpl），与 iDroid 无关。
+- 音频「210 行 Connection refused」：其实是 **21 次重连**（每次 10 行栈），08:53:17.894 之后链路就起来了，**音频是好的**。
+- 震动没有事件：访客没有触摸，本该没有。
+- 「0 次 IOSurface」：走 Metal 路本来就不用 IOSurface。
+
+### 33.4 内核曾经误判的那件事（b87 改掉）
+
+`kernel/loader.cpp` 的 `restore_metal_compositor()` 按 **iPhone 14 的三个地址**去缓存里找字，
+找不到就判定「不是认识的那份缓存 ⇒ 窗口服务器走 CPU」，并给**每个**访客程序加 `CA_DISABLE_ASYNCHRONOUS=1`。
+
+**它错了**：用真缓存字节（`crash-QuartzCore-TEXT.bin`，x1 的 QuartzCore）复核——
+
+- iPhone 14 的 CPU 渲染器补丁字 `0x140DBE09` 在 x1 里 **0 次命中**；
+- `tools/fwprep/cache.go` 对 x1 是 `activePatches = nil`（整份 no-GPU 补丁集都没打）；
+- ⇒ **x1 的 CA 是原版 Metal 版，窗口服务器本来就在 Metal 上**。
+
+**b87 的改法**：未知缓存**不再**当成 CPU 路；`g_cpu_compositor` 这个猜测整个删掉
+（`kernel/loader.h` / `kernel/loader.cpp` / `kernel/proc.cpp`）。日志改成
+`the cache's QuartzCore is not the one known: its renderer is left as it is`。
+那行环境变量改由 app 给（app 知道访客是不是在 CPU 上画：`app/src/dev/idroid/panel/Kernel.java` 的 `--system-env`）。
+
+### 33.5 b87 改的另外两件
+
+**(1) CoreAnimation 的五秒预算 → 四十秒。**
+
+chronod 死在 libsystem_c 的 `abort()`（缓存里 0x187e07b44）：它向 CoreAnimation 要一个同步答复，答复没来。
+站点在 CA 的 render context（`render-context.cpp:1876`，请求名 `request_synchronize`）：
+预算取「调用方自己的超时」与「五秒」里小的那个，到点就放弃。
+这台宿主上第一次请求要等设备（Metal device 现建、管线第一次用要编译），五秒不够。
+
+```
+0x1843a3928:  mov  w8, #5000     0x52827108   ; 五秒
+              umin w8, w24, w8    0x1ac86f08   ; 取调用方超时与五秒里小的那个
+              ucvtf d1, w8
+              ...
+              fmadd d8, d1, d2, d0               ; 截止时刻 = 现在 + 预算
+改后:         mov  w8, #40000    0x52938808   ; 四十秒（编码由 clang 21 判定）
+```
+
+站点**按形状找，不按地址**（`kernel/ca_budget.h`：认 `movz w8,#5000` + `umin w8,w24,w8` 这一对字），
+所以别的缓存的 CA 不会被误改。upstream 对手机缓存也是这么做的（`tools/fwprep/cache.go` 的 QuartzCore `query_displays`）。
+
+**(2) 显示链路会说话。**
+
+- `app/jni/display.c`（**会进 APK**）：逐帧打「帧号 + 尺寸」；宿主藏图层时也打一行。
+- `gpu/host/display_out.hpp`（**进不了 APK**，见 33.7）：每个丢弃分支加计数器，
+  打印缓冲的 format / usage / 行距 / 平面数；Mali 上改用普通缓冲（双平面被拒的那条）。
+
+### 33.6 离线复核（真缓存字节 + 内核那份代码本身，不是另写一份模拟）
+
+```
+单测 13 条全过（tests/host/cabudgettest.cpp）
+
+section __text             addr 0x184261e48 size 0x3fa6d8 -> FOUND
+其余 7 节 -> 无假阳性；sections of code: 8; hits: 1
+site address 0x1843a3928 (expect 0x1843a3928)
+words there: 52827108 1ac86f08 (expect 52827108 1ac86f08)
+after the patch the place is found again: no (the patch took)
+the word there now: 52938808 (expect 52938808)
+```
+
+单测覆盖：找到 / 少了 umin / 少了五秒 / 已经是四十秒 / 没有代码 / 假 Mach-O / 不可执行段 等 13 种情形。
+
+### 33.7 本轮修不了的（说清楚，免得白找）
+
+- **双平面缓冲被拒**（黑屏最可能的原因）：Mali 上要用普通缓冲。这条修在仓库里
+  （`gpu/host/display_out.hpp`），但 APK 里的 `libgpuhost.so` 是**上游预编译件**，
+  重建需要拉 reims-vgpu 与 metal2vulkan 源码 ⇒ **本轮 APK 里没有这个修复**。
+- **访客图 2222 行 vs 面板 2670 行**：来源未定性（访客自己的屏幕尺寸？软件渲染？安全区？）。
+- **chronod 走的就是那处预算**：站点已证明是 x1 的 QuartzCore 里**唯一**的「五秒预算」，
+  但「chronod 那条路就是它」仍是推断，不是证明。
+- **ExclaveOS cryptex 未装**：病根，要重装固件（2.4 GB）。
+- **tccd 堆内的陷阱桩**（pc 0x100d1fcf4，`brk #0x20` 序言，落在访客堆里）：未定性。
+
+### 33.8 b87 的交付
+
+| 东西 | 值 |
+|---|---|
+| 版本名 / 版本号 | 0.9-57-gDUO / 236 |
+| APK | `IDuo-v0.8-b87.apk`（`IDuo-latest.apk` 同文件） |
+| 补丁 | `idroid-duo-v0.9-min-b87.patch`（基线 upstream v0.9 = aece28c） |
+| 仓库提交 | `4505316`（b87 的内核与 app 改动）、`1f4d624`（b86 判读文档） |
+| 固定下载地址 | https://www.chsrus.com/iDroid-Duo/IDuo-latest.apk |
+| 资料空间 | /iDroid-Duo/ |
+
+★ 只改内核与 app 的显示链路，**不用重装固件**；签名固定，`adb install -r` 直接覆盖安装。
+
+★ 装机后要回答的三件事：
+1. **屏幕还有没有画面？**
+2. logcat 里有没有 `display link: frame N: W x H`？
+3. chronod 还 abort 吗？
