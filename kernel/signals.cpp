@@ -1229,7 +1229,9 @@ static void log_call_before(uint64_t lr) {
   int64_t imm = static_cast<int64_t>(insn & 0x03ffffffu);
   if (insn & 0x02000000u) imm -= 0x04000000;
   imm <<= 2;
-  const uint64_t target = lr + static_cast<uint64_t>(imm);
+  // The branch is at lr - 4, and a branch is taken from the address of its own
+  // instruction: the target is that address and the distance, not the return address and it.
+  const uint64_t target = (lr - 4) + static_cast<uint64_t>(imm);
   logf("ikernel: the call before the fault: %08x at %#llx -> %#llx", insn,
        (unsigned long long)(lr - 4), (unsigned long long)target);
   // The code of the function the guest called last: 512 bytes of it, so that a whole
