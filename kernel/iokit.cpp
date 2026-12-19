@@ -1546,6 +1546,15 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
         lay.bytes_per_row >= row_bytes &&
         !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
         tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
+    // The layout of the surface the guest swapped, and the verdict: a swap dropped here
+    // never reaches the screen, and the reason is in the log (the missing-kind log, which
+    // says it too, is off by default).
+    logf("ikernel: the framebuffer: swap %u surface %u: %ux%u, %u byte(s) an element, %u plane(s), "
+         "format %#x, a row of %llu bytes, %llu bytes in all: %s",
+         swap_id, surface_id, w, h, lay.bytes_per_element, lay.plane_count,
+         static_cast<unsigned>(lay.pixel_format), static_cast<unsigned long long>(lay.bytes_per_row),
+         static_cast<unsigned long long>(lay.alloc_size),
+         valid_layout ? "the layout is fine" : "the layout is not: the swap is dropped");
     if (!valid_layout) {
       ILOG(kMissing,
            "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
