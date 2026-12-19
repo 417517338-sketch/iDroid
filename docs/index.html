@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b89</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b90</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -33,75 +33,73 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b89</h1>
-<p class="sub"><b>GPU 路线：显示缓冲不再要「显示级」的 usage。</b>
-b88 把 GPU 宿主重编了，Mali 也认出来了，但黑屏照旧——<b>平台给我们的显示缓冲是面板自己的
-10bit 双平面格式（550），访客的拷贝被 metal2vulkan 拒了</b>。
-b89 换掉那个 usage：只要一份<b>线性</b>的普通缓冲。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b90</h1>
+<p class="sub"><b>GPU 路线：把访客的「深帧缓冲」这条路关掉。</b>
+b89 的改动生效了——平台这次给的是<b>线性</b>的窗口（格式 1）——但访客自己的 drawable
+仍然是 <b>10bit 双平面</b>（Metal 的 550），拷贝照旧被拒。
+b90 查清了深帧缓冲的来由，并关掉它。</p>
 
-<div class="ok"><b>与 b72–b88 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b89.apk</code><br>
-<b>不用重装固件</b>（b89 只改 GPU 宿主）。</div>
+<div class="ok"><b>与 b72–b89 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b90.apk</code><br>
+<b>不用重装固件</b>（b90 只改内核与 app）。</div>
 
-<h2>这一轮的因果链（钉死了）</h2>
-<pre>rvg_android_set_native_window(display->window());     // gpu-host.cpp:392
-rvg_android_replace_native_window(next_window);      // display_out.hpp:164</pre>
+<h2>b89 的日志：一半成功</h2>
+<pre>the display: an image reader of 1878 x 2670, usage 0x103   ← 新分支生效
+the display: the window: 1878 x 2670, its buffers' format 1 ← 平台给了线性缓冲
+copyFromBuffer…: refused it (a two-plane texture's TexelPitch is not built)
+  … into a texture of format 550 1878x2670x1, … surface-image  ← 访客那侧没变</pre>
 <ul>
-<li>访客画的<b>就是我们自己那个 AImageReader 的窗口</b>：宿主把窗口交给库，库据此建
-    <b>Vulkan surface 与 swapchain</b>。</li>
-<li>⇒ <b>swapchain 图像的格式 = 平台给我们这个窗口挑的缓冲格式</b>
-    ⇒ 访客的 surface 纹理就是那张图像（<code>format 550 1878x2670x1 … surface-image</code>，日志里一字不差）。</li>
-<li>平台为什么给 550：usage 带 <code>GPU_FRAMEBUFFER</code>(0x200) = 「给显示用的缓冲」
-    ⇒ 平台按面板自己的格式给（10bit 双平面 <code>RGB10A8_2P_XR10</code>，5 字节/像素）。</li>
-<li>⇒ 访客的线性 RGBA8 图往那张纹理里拷，被拒（<code>a two-plane texture's TexelPitch is not built</code>）
-    ⇒ <b>一帧也没上屏</b>。</li>
+<li><b>宿主窗口的格式不决定访客 drawable 的格式</b>：访客的 drawable 是<b>它自己要的</b>
+    （<code>IOSurfacePixelFormat</code>），550 = <code>MTLPixelFormatRGB10A8_2P_XR10</code>（10bit，alpha 单独一个平面）。</li>
+<li>我们自己的注释写明了来由：显示有 <b>extended colour</b> 时，Core Animation 就合成进<b>深帧缓冲</b>；
+    窗口服务器的显示标志 <b>bit 3 = extended colours</b>，<b>它同时决定帧缓冲的格式</b>。</li>
+<li><b>偏好那条路已经排除</b>：<code>fwprep: data took 195ms</code> ⇒ <code>CAEnableDeepFramebuffer=false</code> 早就写进去了，
+    帧缓冲仍是深的。</li>
 </ul>
 
-<h2>b89 改了什么</h2>
-<table>
-<tr><th></th><th>b88</th><th>b89</th></tr>
-<tr><td>usage（Mali 上）</td><td>0x303</td><td><b>0x103</b>（去掉 <code>GPU_FRAMEBUFFER</code>）</td></tr>
-<tr><td>平台给的缓冲</td><td>面板自己的 10bit 双平面（550）</td><td><b>应当是线性的（格式 1）</b></td></tr>
-<tr><td>新日志</td><td>—</td><td><code>the display: the window: W x H, its buffers' format N</code></td></tr>
-</table>
-<p>两个显示级 usage 都会引出面板格式：<code>COMPOSER_OVERLAY</code>(0x800) 与 <code>GPU_FRAMEBUFFER</code>(0x200)。
-现在只要 <code>GPU_SAMPLED_IMAGE|CPU_READ_OFTEN</code>(0x103)——<b>一份普通的线性缓冲</b>。</p>
+<h2>关于「Duo 支持内外屏」</h2>
+<p>这一轮<b>第一次出现两个访客 surface</b>（550 与 554），另有 8bit 的 BGRA8 imageblock。
+Duo 是折叠屏，我们只发布<b>一块</b>面板给访客（1878×2670 = 内屏），
+而固件自己的设备树可能带着<b>两个显示节点</b>——内核原样发布设备树，访客也许同时看到内外屏，
+深帧缓冲是<b>内屏</b>那条的性质。</p>
+<p>⇒ b90 先把这件事<b>问清楚</b>：内核开机时说明<b>显示节点有几个</b>、每个<b>自己关于颜色/格式说了什么</b>，
+app 同时报告偏好文件的真实状态。</p>
 
-<div class="warn"><b>本轮拿到的日志与上一轮逐字节相同</b>（gpu-host.log / ikernel.log / logcat.txt 的 md5 全一样），
-是重试产物，设备上装的还是 b88 ⇒ 没有新信息。</div>
+<h2>b90 改了什么</h2>
+<ol>
+<li><b>内核</b>：非 Mac 设备一律把显示节点的 <code>IOMFBRGBMultiPlaneSupportKey</code> 置 false
+    （原来只有 Mac 分支设过 true，iOS 设备沿用固件自己的值 ⇒ 折叠屏内屏的 extended colour
+    把访客推进深帧缓冲）。</li>
+<li><b>内核</b>：开机时说一次——几个显示节点、每个显示节点关于颜色/格式的话。</li>
+<li><b>app</b>：开机时报告偏好文件在不在、是 binary 还是 text、有没有那个键，以及访客用户自己的全局偏好在不在。</li>
+</ol>
 
-<h2>装机后请回答五件事</h2>
+<h2>装机后请回答六件事</h2>
 <ol>
 <li><b>屏幕有画面了没有？</b></li>
-<li>logcat 里有没有 <code>display link: frame N: W x H</code>？</li>
-<li>gpu-host.log 里有没有 <code>the display: N frames to the app</code>？</li>
+<li>logcat 里有没有 <code>display link: frame N</code>？</li>
 <li>还有没有 <code>refused it (a two-plane texture's TexelPitch is not built)</code>？</li>
-<li><b><code>the display: the window: …, its buffers' format ?</code> 是几？</b>（1 = 线性，550 = 还是双平面）</li>
+<li><b>ikernel.log 里 <code>ikernel: the display: N display node(s)</code> 的 N 是几？</b>（N &gt; 1 就是固件带着内外屏两个显示节点）</li>
+<li><b>ikernel.log 里 <code>ikernel: the display &lt;名字&gt;: …</code> 说了什么？</b></li>
+<li>logcat 里 <code>the framebuffer's depth: …</code> 说了什么？</li>
 </ol>
-<p>第 5 条是这一轮的关键读数：若仍是 550，下一版就用
-<code>ANativeWindow_setBuffersGeometry(…, WINDOW_FORMAT_RGBA_8888)</code> 强行要线性。</p>
 
 <h2>离线验收（全过）</h2>
-<pre>版本 0.9-59-gDUO / 238        签名与 b72–b88 相同（SHA-256 dc07d8cc…7839）
-APK 26,953,950 B              md5 2d18a5949648db3e5cdb78a2e7b96484
+<pre>版本 0.9-60-gDUO / 239        签名与 b72–b89 相同（SHA-256 dc07d8cc…7839）
+APK 26,958,046 B              md5 91918e7219b43008852197d205851dd0
 libgpuhost.so 是我们的（539,832 B）   libreims_vgpu.so 是官方 v0.9 的
-宿主导入的每个 rvg_* 在库里都有          Metal bundle 是官方 v0.9 的（wire-version-3）
-
-反汇编（包里那个 libgpuhost.so，make_reader）：
-354b4: mov  w10, #0x900      ; 非 Mali 那条（COMPOSER_OVERLAY）
-354b8: mov  w11, #0x103      ; Mali 那条（本次的改动）
-354c8: orr  w9, w9, w8       ; panvk_ 或 mali
-354dc: csel x21, x11, x10, ne ; ⇒ Mali 上取 0x103
-35548: bl   AImageReader_newWithUsage@plt  （x3 = 选中的 usage）</pre>
+宿主的 usage 仍是 0x103（0x303 已不在包里）
+内核里有：IOMFBRGBMultiPlaneSupportKey、display node(s)、the display %s: %s
+app 的 dex 里有：the framebuffer's depth、the managed preference、the user's own global preferences</pre>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b89）</span></a>
-  <a href="IDuo-v0.8-b89.apk"><b>IDuo-v0.8-b89.apk</b><span>APK · 0.9-59-gDUO / 238 · 与 b72–b88 同签名</span></a>
-  <a href="IDuo-v0.8-b88.apk"><b>IDuo-v0.8-b88.apk</b><span>上一版（b88）· 0.9-58-gDUO / 237 · 同签名</span></a>
-  <a href="交接_b89.md"><b>交接_b89.md</b><span>这一版：因果链、Mali 的普通缓冲、验收、还没解决的</span></a>
-  <a href="交接_b88.md"><b>交接_b88.md</b><span>上一版：GPU 宿主重编、ABI 与 upstream v0.9</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 35/36 节 = 这两轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b89.patch"><b>idroid-duo-v0.9-min-b89.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b90）</span></a>
+  <a href="IDuo-v0.8-b90.apk"><b>IDuo-v0.8-b90.apk</b><span>APK · 0.9-60-gDUO / 239 · 与 b72–b89 同签名</span></a>
+  <a href="IDuo-v0.8-b89.apk"><b>IDuo-v0.8-b89.apk</b><span>上一版（b89）· 0.9-59-gDUO / 238 · 同签名</span></a>
+  <a href="交接_b90.md"><b>交接_b90.md</b><span>这一版：深帧缓冲的来由、多平面、内外屏、验收</span></a>
+  <a href="交接_b89.md"><b>交接_b89.md</b><span>上一版：窗口格式 1 生效，访客那侧仍是 550</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 36/37 节 = 这两轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b90.patch"><b>idroid-duo-v0.9-min-b90.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>
   <a href="triage.sh"><b>triage.sh</b><span>日志包自检：包里有什么、关键行在哪</span></a>

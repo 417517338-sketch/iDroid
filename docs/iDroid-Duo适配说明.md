@@ -4532,3 +4532,65 @@ NDK 的 usage 值逐字核对（`android/hardware_buffer.h`）：
 ★ 装机后要回答：屏幕有没有画面、`display link: frame N` 有没有、`frames to the app` 有没有、
 还有没有 `two-plane` 那条拒绝，以及**`its buffers' format` 是 1 还是 550**。
 若仍是 550 ⇒ b90 用 `ANativeWindow_setBuffersGeometry(..., WINDOW_FORMAT_RGBA_8888)` 强行要线性。
+
+## 37. b90：显示的多平面能力关掉，访客深帧缓冲的来由查清（2026-12-19）
+
+### 37.1 b89 的日志：一半成功
+
+```
+the display: an image reader of 1878 x 2670, usage 0x103 (a plain buffer: the GPU is Mali's)
+the display: the window: 1878 x 2670, its buffers' format 1
+```
+
+**b89 的改动生效**（去掉 `GPU_FRAMEBUFFER` ⇒ 平台不再回面板自己的 10bit 双平面），
+但**访客的 drawable 仍是 550**（`copyFromBuffer … into a texture of format 550 … surface-image`，
+照旧被拒 ⇒ 仍黑屏）。
+
+⇒ **上一轮那条因果链只对了一半**：宿主窗口的格式**不**决定访客 drawable 的格式。
+访客的 drawable 是**它自己要的**（`IOSurfacePixelFormat`，`kernel/iokit.cpp:2928`），
+550 = Metal 的 `MTLPixelFormatRGB10A8_2P_XR10`（10bit，alpha 单独一个平面）。
+
+### 37.2 深帧缓冲的来由（我们自己的注释）
+
+- `tools/fwprep/data.go:106`：显示有 extended colour（HasExtendedColorDisplay）时，
+  没有那个偏好，CA 就合成进**深帧缓冲**（RGB10A8_2P_XR10，alpha 一个平面）。
+- `tools/fwprep/cache.go:123`：窗口服务器的显示标志 **bit 3 = extended colours**，
+  **它同时决定帧缓冲的格式**。
+
+⇒ 显示的 extended colour ⇒ 深帧缓冲 ⇒ 访客的拷贝被拒 ⇒ 一帧不上屏。
+
+### 37.3 偏好这条排除掉了
+
+`fwprep: data took 195ms` ⇒ data 作业跑过，写的正是 `CAEnableDeepFramebuffer=false`
+⇒ **偏好已是 false，帧缓冲仍是深的** ⇒ 偏好在这个设备上不是杠杆。
+★ `fwprep` 的 `writePlist` 写的是 **binary plist**（`tools/fwprep/install.go:329`）
+⇒ app 里按文本找键的代码读不出值。
+
+### 37.4 内外屏与这一轮的两个 surface
+
+这一轮**第一次有两个访客 surface**：surface 1（550，拷贝被拒）与 surface 2（554），
+另有 imageblock 是 80（BGRA8）与 10（R8）。
+Duo 是折叠屏（固件支持内外屏），我们只发布**一块**面板（1878×2670 = 内屏），
+而固件自己的设备树（V68）可能带着**两个显示节点** ⇒ 访客可能同时看到内外屏，
+深帧缓冲是**内屏**那条的性质。
+
+### 37.5 b90 改的
+
+- **内核**：非 Mac 设备把显示节点的 `IOMFBRGBMultiPlaneSupportKey` 置 false
+  （原来只有 Mac 分支设过 true）；开机时说明**显示节点有几个**、每个**自己关于颜色/格式说了什么**。
+- **app**：开机时报告偏好文件的真实状态（binary/text、有没有键）与访客用户自己的全局偏好在不在。
+
+### 37.6 交付
+
+| 东西 | 值 |
+|---|---|
+| 版本 | 0.9-60-gDUO / 239 |
+| APK | `IDuo-v0.8-b90.apk`，26,958,046 B，md5 `91918e7219b43008852197d205851dd0` |
+| 补丁 | `idroid-duo-v0.9-min-b90.patch` |
+| 提交 | `059382c`（内核：多平面关掉 + 显示节点的话）、`0c43604`（app：偏好状态） |
+| 签名 | 与 b72–b89 相同（SHA-256 `dc07d8cc…7839`）⇒ `adb install -r` 覆盖 |
+
+★ 只改内核/app ⇒ **不用重装固件**。
+★ 装机后要回答：屏幕有没有画面、有没有 `display link: frame N`、还有没有 `two-plane` 那条拒绝、
+**`ikernel: the display: N display node(s)` 的 N 是几**、那个显示节点关于颜色/格式说了什么、
+以及 `the framebuffer's depth: …` 的内容。
