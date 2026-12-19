@@ -79,6 +79,13 @@ void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_I
 bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
 // The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
 int32_t memorystatus_level();
+// Claims the writing out of the image table the dyld works with: true for the first
+// process that asks, false for the others. The table is the same in every process, and
+// writing it out for each of them cost four files and two dozen lines per process.
+bool claim_image_table_written();
+// Counts the opens of the paths the guest's dyld looks the shared cache up by. The count
+// is in the shared arena, so it is the guest's count and not one process's.
+uint32_t note_cache_open();
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
 bool is_protected_daemon(const char* path);

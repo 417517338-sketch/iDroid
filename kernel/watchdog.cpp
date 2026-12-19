@@ -25,6 +25,7 @@
 #include <pthread.h>
 
 #include "log.h"
+#include "proc.h"
 #include "sampler.h"
 #include "signals.h"
 #include "trap.h"
@@ -100,6 +101,15 @@ static void* watch(void*) {
     sleep(2);
     const timespec now = now_ts();
     const uint64_t count = trap::guest_traps();
+    // The guest's state: how many processes it has, and how much of the host's memory is
+    // left. A boot that crawls is a guest that waits for something, and these say
+    // whether it is the guest's own doing or the host's.
+    {
+      int32_t pids[proc::kMaxProcs];
+      const int n = proc::host_pids(pids, proc::kMaxProcs);
+      logf("ikernel: the guest has %d processes, %llu traps, and the host's memory is at %d%%",
+           n, (unsigned long long)count, proc::memorystatus_level());
+    }
     if (count != traps) {
       // The guest did something: it is alive, and the place it did it at is where it is.
       traps = count;
@@ -112,6 +122,11 @@ static void* watch(void*) {
              (unsigned long long)trap::guest_last_trap_pc(),
              (unsigned long long)trap::guest_same_place(),
              (unsigned long long)trap::guest_clock_traps());
+        // Where the guest was: the sampler counted the places it was at. It is said every
+        // period, not only when the guest goes quiet, so that a boot that crawls shows
+        // where it crawls. The places are addresses in this library, and the library's
+        // own symbols name them.
+        sampler::report();
       }
       continue;
     }

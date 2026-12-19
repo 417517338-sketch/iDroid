@@ -137,6 +137,9 @@ final class Kernel {
         // Hardware rendering, where the GPU's host starts.
         PhoneDisplay display = null;
         String macPanelSpec = null;
+        // The Duo's screen the guest is given: the GPU's host draws into a window of that
+        // shape, so the window and the geometry the kernel publishes are one and the same.
+        int[] duoPanel = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
@@ -164,7 +167,9 @@ final class Kernel {
             // geometry the kernel publishes is the one that matches the host's own screen.
             // The guest reads it when it opens the display, so a change of it (the host's
             // foldable folded or unfolded) wants a new boot.
-            activeDuoPanel = Device.duoPanelSpec(Device.hostDisplay(c));
+            android.view.Display hostScreen = Device.hostDisplay(c);
+            duoPanel = Device.duoPanel(hostScreen);
+            activeDuoPanel = duoPanel[0] + "x" + duoPanel[1] + "@" + duoPanel[2];
             cmd.add("--panel");
             cmd.add(activeDuoPanel);
         } else if (device == Device.MAC) {
@@ -175,7 +180,7 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
-        java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera);
+        java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera, duoPanel);
         cmd.addAll(gpu);
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
         if (cpuDisplay) {

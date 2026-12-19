@@ -302,10 +302,15 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   const char* gpth = gstr(p);
   if (!gpth) return Sys::fail(d::EFAULT_);
   // dyld looks for the shared cache by path: what it opens, and what it gets, decides
-  // whether it registers the images of the cache. This is the record of that search,
-  // so it is written whatever the log level is.
+  // whether it registers the images of the cache. The first of that search is written
+  // out whatever the log level is, and after that only every five hundredth: a guest
+  // that opens /usr/lib/dyld twenty times a second wrote thousands of lines, and the
+  // count says it as well as the lines did.
   const bool cache_path = strstr(gpth, "dyld") || strstr(gpth, "/private/preboot");
-  if (cache_path) logf("ikernel: open %s", gpth);
+  if (cache_path) {
+    const uint32_t n = proc::note_cache_open();
+    if (n <= 32 || n % 500 == 0) logf("ikernel: open %s (the %u)", gpth, n);
+  }
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
   if (int e = at_path(dirfd, p, follow, host_path)) {
@@ -2502,7 +2507,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (n == B_terminate_with_payload && static_cast<int32_t>(a[0]) != proc::self_pid()) {
         // terminate_with_payload(pid, namespace, code, payload, size, reason_string, flags):
         // another process (RunningBoard ending an app or extension): SIGKILL with a reason.
-        ILOG(kMissing, "terminate_with_payload: pid %d ends pid %d: %s", proc::self_pid(),
+        // The guest's own doing: one process ending another (RunningBoard ending an
+        // app or an extension). It is said whatever the log's level: a boot in which the
+        // guest kills its own extensions is a boot that is not getting on with it.
+        logf("ikernel: terminate_with_payload: pid %d ends pid %d: %s", proc::self_pid(),
              static_cast<int32_t>(a[0]), str ? gstr(str) : "");
         const uint64_t k[3] = {a[0], 9, 0};
         return proc::kill(c, k);

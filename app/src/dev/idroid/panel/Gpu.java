@@ -123,7 +123,8 @@ final class Gpu {
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start. See attempts() for driver and compositor selection.
      */
-    static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
+    static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera,
+            int[] duoPanel) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -157,6 +158,13 @@ final class Gpu {
                 if (device == Device.MAC) {
                     int[] geom = Device.macPanelGeometry(c);
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
+                } else if (device == Device.DUO && duoPanel != null) {
+                    // The Duo's screen the guest is given: the window the host draws into
+                    // has the shape of the geometry the kernel publishes. The identity's
+                    // own panel is the Duo's inner screen, which is another shape when the
+                    // host shows the guest on its outer screen, and a picture of one shape
+                    // in a window of another is not shown.
+                    Collections.addAll(cmd, "--mode", duoPanel[0] + "x" + duoPanel[1]);
                 } else if (display != null) {
                     Collections.addAll(cmd, "--mode", display.mode());
                 } else if (device != Device.WATCH) {

@@ -206,7 +206,12 @@ constexpr int kRingPollMs = 4;
 // How long a wait for completions may hold before it answers anyway: the guest takes the
 // records from the shared ring itself, so an answer with the count unchanged lets its
 // completion thread run again and look for them.
-constexpr int kWaitLimitMs = 1000;
+// The queues' rings are looked at every kRingPollMs, so a hundred milliseconds is many
+// looks. A longer wait only holds the guest's own channel: the guest's processes wait for
+// their command buffers, and a wait that holds them two seconds each is what makes a boot
+// crawl (the device's completions are late on this runtime, and the guest's wait for
+// them is its own; the host's answer is only the guest's chance to look at the ring).
+constexpr int kWaitLimitMs = 100;
 // The record ikernel reads a device from (kernel/gpu.cpp).
 struct Record {
   uint32_t magic;
@@ -466,7 +471,8 @@ class Host {
     const uint64_t end = (size_ - RGFX_CURSOR_SPAN) & ~(kPage - 1);
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
     perf_.init();
-    peers_.start([this](uint64_t watch_id) { on_peer_gone(watch_id); });
+    if (!peers_.start([this](uint64_t watch_id) { on_peer_gone(watch_id); }))
+      say("the peer watcher does not run: every wait for completions answers at its limit");
     service_ = std::thread([this] { service_loop(); });
     RgfxDeviceInfo info;
     memcpy(&info, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET, sizeof info);
@@ -1971,8 +1977,14 @@ class Host {
               break;
             continue;
           }
-          c.wakes_changed.wait_until(hold, next_check);
+          // No peer to raise the ring's vector (the watcher is not running, or it
+          // failed), so the ring is looked at here. The wait ends at the limit as well:
+          // without it a wait that the device does not answer holds the guest for as long
+          // as it takes, and a guest that is held is a guest that does not boot.
+          const auto until = next_check < limit ? next_check : limit;
+          c.wakes_changed.wait_until(hold, until);
           if (c.wakes != in[0] || c.closed) break;
+          if (std::chrono::steady_clock::now() >= limit) break;
           if (std::chrono::steady_clock::now() >= next_check) {
             hold.unlock();
             const bool is_gone = peer_gone(fd);

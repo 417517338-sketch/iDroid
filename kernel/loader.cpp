@@ -26,6 +26,7 @@
 #include "memobj.h"
 #include "macho.h"
 #include "path.h"
+#include "proc.h"
 #include "secure_indicator.h"
 #include "signals.h"
 #include "trap.h"
@@ -930,12 +931,20 @@ void prepare_cache_dyld_image_info(const Image& onDisk) {
   // with a piece of what follows it as well, since that is where the dyld keeps the
   // globals it uses all the time (an earlier attempt to use that room for the kernel's
   // own notifier cleared them, and the dyld went on with them cleared).
-  write_guest_file("dyld-ALL_IMAGE_INFO-disk.bin", disk_addr, disk_size);
-  write_guest_file("dyld-ALL_IMAGE_INFO-cache.bin", info_addr, info_size);
-  if (vm::range_in_guest(disk_addr + disk_size, 0x400))
-    write_guest_file("dyld-ALL_IMAGE_INFO-disk-after.bin", disk_addr + disk_size, 0x400);
-  if (vm::range_in_guest(info_addr + info_size, 0x400))
-    write_guest_file("dyld-ALL_IMAGE_INFO-cache-after.bin", info_addr + info_size, 0x400);
+  //
+  // Once, not once per process: the tables are the same in every process (the dyld is
+  // mapped at the same place in all of them), and a boot of five hundred processes wrote
+  // them two thousand times over, four files and two dozen lines each time. The flag is
+  // in the shared arena, so the first process to ask is the only one that writes.
+  const bool first = proc::claim_image_table_written();
+  if (first) {
+    write_guest_file("dyld-ALL_IMAGE_INFO-disk.bin", disk_addr, disk_size);
+    write_guest_file("dyld-ALL_IMAGE_INFO-cache.bin", info_addr, info_size);
+    if (vm::range_in_guest(disk_addr + disk_size, 0x400))
+      write_guest_file("dyld-ALL_IMAGE_INFO-disk-after.bin", disk_addr + disk_size, 0x400);
+    if (vm::range_in_guest(info_addr + info_size, 0x400))
+      write_guest_file("dyld-ALL_IMAGE_INFO-cache-after.bin", info_addr + info_size, 0x400);
+  }
 
   // The table is not written into. What is in it on a device is what the dyld on the
   // disk made of it, and the dyld on the disk is not run here, so there is nothing to
@@ -948,17 +957,19 @@ void prepare_cache_dyld_image_info(const Image& onDisk) {
   // What the two tables hold is written out instead, word by word, so that the field the
   // dyld follows (the one at +0x48, which it reads and then reads again at +0x20) can be
   // compared with what it should be on a device.
-  logf("ikernel: the image table in the cache, the first words:");
-  for (uint32_t off = 0; off + 8 <= info_size && off < 0x60; off += 8) {
-    uint64_t v = 0;
-    memcpy(&v, reinterpret_cast<const uint8_t*>(info_addr + off), 8);
-    logf("ikernel:   +0x%02x = %#llx", off, (unsigned long long)v);
-  }
-  logf("ikernel: the image table on the disk, the first words:");
-  for (uint32_t off = 0; off + 8 <= disk_size && off < 0x60; off += 8) {
-    uint64_t v = 0;
-    memcpy(&v, reinterpret_cast<const uint8_t*>(disk_addr + off), 8);
-    logf("ikernel:   +0x%02x = %#llx", off, (unsigned long long)v);
+  if (first) {
+    logf("ikernel: the image table in the cache, the first words:");
+    for (uint32_t off = 0; off + 8 <= info_size && off < 0x60; off += 8) {
+      uint64_t v = 0;
+      memcpy(&v, reinterpret_cast<const uint8_t*>(info_addr + off), 8);
+      logf("ikernel:   +0x%02x = %#llx", off, (unsigned long long)v);
+    }
+    logf("ikernel: the image table on the disk, the first words:");
+    for (uint32_t off = 0; off + 8 <= disk_size && off < 0x60; off += 8) {
+      uint64_t v = 0;
+      memcpy(&v, reinterpret_cast<const uint8_t*>(disk_addr + off), 8);
+      logf("ikernel:   +0x%02x = %#llx", off, (unsigned long long)v);
+    }
   }
 }
 

@@ -136,6 +136,8 @@ struct Table {
   int32_t next_pid;
   std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
                                    // so forks and other processes read pid 1's live value)
+  std::atomic<uint32_t> image_table_written;  // the image table was written out, by one process
+  std::atomic<uint32_t> cache_opens;  // the opens of the paths dyld looks the cache up by
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
@@ -582,6 +584,16 @@ void on_exit(int status) {
 // and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
+
+bool claim_image_table_written() {
+  if (!g) return true;
+  return g->image_table_written.exchange(1, std::memory_order_acq_rel) == 0;
+}
+
+uint32_t note_cache_open() {
+  if (!g) return 1;
+  return g->cache_opens.fetch_add(1, std::memory_order_relaxed) + 1;
+}
 
 bool host_mem_available_bytes(uint64_t* out) {
   if (!out) return false;
