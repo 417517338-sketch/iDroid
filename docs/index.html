@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b95</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b96</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -33,78 +33,80 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b95</h1>
-<p class="sub"><b>病根找到了：你现在跑的根本不是 Duo 的固件。</b>
-b94 的改动生效了（出帧从「137 秒 1 次」变成「10 fps」），但日志包里的
-<code>device.txt</code> 说得很清楚：<b>app 当前选的设备是「手机（iPhone 14）」，装的也是它的固件</b>，
-而屏幕是 Duo 的面板 1878×2670 ⇒ 访客按 iPhone 14 的布局画到更宽的屏幕上 ⇒ <b>看着不像 Duo，滑动也点不到东西</b>。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b96</h1>
+<p class="sub"><b>「为什么是 iPhone 14」的答案，以及装上 Duo 固件后身份会自己变对。</b>
+b96 还让内核<b>每帧说出它等了谁</b>——访客大部分时间不画，最可能就是它在等一个永远不到的事件。</p>
 
-<div class="no"><b>不是固件下错了机型。</b>fwprep 装固件时按机型找
-<code>Firmware/all_flash/DeviceTree.&lt;板&gt;.im4p</code>，别的机型没有那个成员 ⇒ 装错机型会<b>直接失败</b>。
-是<b>设备没切到 Duo</b>。</div>
+<div class="ok"><b>与 b72–b95 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b96.apk</code><br>
+<b>不用重装固件</b>（b96 只改内核与 app）。</div>
 
-<div class="ok"><b>与 b72–b94 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b95.apk</code><br>
-<b>不用重装固件</b>（b95 只改 app）。</div>
+<h2>「14」不是巧合，也不是软件在伪装</h2>
+<ul>
+<li>app 里的「手机」是<b>上游 iDroid 的默认目标机 iPhone14,7</b>：
+    <code>fwprep/identity.go</code> 的 <code>phoneModel</code>、<code>fwprep/install.go</code> 的
+    <code>phoneDevice</code>、<code>kernel/identity.h</code> 的默认 <code>machine</code>、
+    <code>kernel/bsd_sysctl.cpp</code> 的抄写基准，全是它。<b>上游没有 iPhone 18 的适配</b>；
+    我们的主线是 Duo，Duo 的一整套是我们自己补的。</li>
+<li>那份日志<b>确实跑的是 iPhone14,7 的固件</b>：<code>device.txt</code> 列的是<b>当前设备的主目录</b>
+    （<code>listing(Kernel.home(c))</code>）——里面有 <code>root/</code>、<code>panel.sock</code>…
+    （= files/ 顶层 = 手机的主目录），<b>没有 <code>files/device</code></b> ⇒ 从没选过设备 ⇒ 默认「手机」。
+    你 15:48 的截图已是「iPhone Duo · 当前运行」⇒ <b>切换发生在采集之后</b>。</li>
+</ul>
 
-<h2>证据</h2>
-<pre>device.txt 的 files/ 下：
-  没有 device      ← app 没选过设备 ⇒ Device.current() 取默认的「手机」
-  没有 duo/       ← Duo 的固件没装
-  root/           ← 装的是 iPhone14,7 的固件（iOS 27.2.1 / 24B156）
+<h2>装上 Duo 的固件后，身份会自己变对（可验证）</h2>
+<p>fwprep 装固件时会写 <code>root/System/Library/Caches/idroid/identity</code>：</p>
+<pre>machine=iPhone19,4  board=V68  target_type=V68
+os_version=27.2.1   os_build=24B91034
+panel_width=1878   panel_height=2670   panel_ppi=430</pre>
+<ul>
+<li><b>iPhone14,7 反而会把这个文件删掉</b>（它是内核的默认）⇒ 手机永远是那套默认值。</li>
+<li>内核从那里读身份 ⇒ 机型、系统版本、面板尺寸<b>一起变对</b> ⇒
+    <b>布局是 Duo 的、触摸坐标按 1878×2670@430 解释</b>。</li>
+<li>app 传的 <code>--phone-display</code> 只在 {320,346,390,406,460,520} 点宽里生效 ⇒ 1878 不在内
+    ⇒ <b>用的正是 identity 文件里的 Duo 尺寸</b>。</li>
+</ul>
 
-ikernel: the display: the colour mode is published: 8 bits a pixel
-ikernel: the display: the timing is published: 1878 x 2670 at 120 Hz
-ikernel: the display disp0: its mode: … Active=1878, Total=1958, SyncRate=7864320 (120 Hz),
-  VerticalAttributes=Active=2670, Total=2730 …
-
-frames: 14 swaps in 1340 ms   ← b93 是「1 swap in 136892 ms」
-ikernel: touches: 185 moves in 1018 ms   ← 触摸到了内核，访客却不滚</pre>
-
-<h2>该做什么</h2>
+<h2>b96 改了什么</h2>
 <ol>
-<li><b>设置 → 设备 → 切到「iPhone Duo」</b>（app 会结束当前内核并按新设备重启）。</li>
-<li><b>固件让 app 从 Apple 官方服务器下载</b>：iPhone19,4 / iOS 27.2.1 / 24B91034，<b>13.4 GB</b>
-    （也可以用本地 IPSW 安装，app 支持，但必须是这个机型与版本）。</li>
-<li><b>卸载前先备份</b>：本轮新增的设置页入口（见下）。</li>
-<li>装完开机：布局应该是 iPhone 的了，滑动应该能动了。</li>
+<li><b>内核</b>：<code>--log frames</code> 下每帧说出<b>它等了哪个事件、等到了没有</b>、
+    <b>上屏时信号了什么</b>（<code>it came</code> / <code>it did not come</code>）。
+    访客的合成器只在上一帧完整后才画下一帧 ⇒ <b>一个等不到的事件，就是一帧永远不来</b>。</li>
+<li><b>app</b>：设备列表里「iPhone 14」那行标出<b>「iDroid 的默认机型」</b>。</li>
 </ol>
 
-<h2>b95 加的：设置页能备份固件了</h2>
-<ul>
-<li><b>「备份固件」</b> ⇒ 打开<b>系统自带的目录选择器</b> ⇒ 把 app 已下载的固件成员复制到
-    <b>你选的目录</b>下的 <code>iDroid-&lt;机型&gt;/</code>，并写一份 <code>firmware-info.txt</code>
-    （机型、版本、build、来源 URL、各文件大小、时间）。</li>
-<li><b>「恢复固件」</b> ⇒ 选那个目录 ⇒ 拷回 app ⇒ <b>之后安装固件不用再下载</b>。</li>
-<li>设备列表每行标出<b>「固件已安装 / 没装」</b>。</li>
-<li>目录由你选 ⇒ 不需要存储权限，也不会被卸载带走。</li>
-</ul>
+<h2>装 Duo 固件之前：两件事</h2>
+<ol>
+<li><b>先备份</b>（b95 的入口）：设置 →「备份固件」⇒ 选 <code>/sdcard</code> 下的目录，
+    把现在这套 iPhone 14 的固件拷出去。</li>
+<li><b>再腾空间</b>：设置 →「删除系统」把手机的系统删掉（Duo 要另下 <b>13.4 GB</b>、安装约需 <b>60 GB</b> 空余）。</li>
+</ol>
 
 <h2>装机后请回答五件事</h2>
 <ol>
-<li>设置里有没有<b>「备份固件 / 恢复固件」</b>？备份一次，看 <code>/sdcard</code> 下有没有 <code>iDroid-iPhone19_4/</code>。</li>
-<li><b>切到「iPhone Duo」并下载官方固件后</b>，开机：<b>画面还是 iPhone 14 的布局吗？</b></li>
-<li><b>滑动能动了吗？</b></li>
-<li><code>frames: N swaps in M ms</code> 每秒那行的 N 是多少？</li>
+<li><b>画面</b>：还是 iPhone 14 的布局，还是 Duo 的？</li>
+<li><b>滑动</b>能动了没有？</li>
+<li><code>frames: swap N waits for …</code>：等的是哪个事件？<code>it came</code> 还是 <code>it did not come</code>？</li>
+<li><code>frames: N swaps in M ms</code> 每秒那行的 N？</li>
 <li>访客 surface 还是 552 还是 BGRA8？</li>
 </ol>
 
 <h2>离线验收（全过）</h2>
-<pre>版本 0.9-65-gDUO / 244        签名与 b72–b94 相同（SHA-256 dc07d8cc…7839）
+<pre>版本 0.9-66-gDUO / 245        签名与 b72–b95 相同（SHA-256 dc07d8cc…7839）
 libgpuhost.so 是我们的          libreims_vgpu.so / Metal bundle 是官方 v0.9 的
 宿主的 usage 仍是 0x103
-内核：b94 的颜色模式与时序 + b93 的全部字符串
-app：备份/恢复的入口在，SAF 与树文档的调用在
+内核：b96 的等待/信号诊断 + b94/b93 的全部字符串
+app：备份/恢复固件 + 「默认机型」标注
 fwprep：偏好在 job 里每次都写</pre>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b95）</span></a>
-  <a href="IDuo-v0.8-b95.apk"><b>IDuo-v0.8-b95.apk</b><span>APK · 0.9-65-gDUO / 244 · 与 b72–b94 同签名</span></a>
-  <a href="IDuo-v0.8-b94.apk"><b>IDuo-v0.8-b94.apk</b><span>上一版（b94，发布显示模式与时序）· 0.9-64-gDUO / 243 · 同签名</span></a>
-  <a href="交接_b95.md"><b>交接_b95.md</b><span>这一版：固件是手机的不是 Duo 的、备份/恢复固件</span></a>
-  <a href="交接_b94.md"><b>交接_b94.md</b><span>上一版：显示器没有时序、补上颜色模式与时序</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 41/42 节 = 这两轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b95.patch"><b>idroid-duo-v0.9-min-b95.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b96）</span></a>
+  <a href="IDuo-v0.8-b96.apk"><b>IDuo-v0.8-b96.apk</b><span>APK · 0.9-66-gDUO / 245 · 与 b72–b95 同签名</span></a>
+  <a href="IDuo-v0.8-b95.apk"><b>IDuo-v0.8-b95.apk</b><span>上一版（b95，加了固件备份/恢复）· 0.9-65-gDUO / 244 · 同签名</span></a>
+  <a href="交接_b96.md"><b>交接_b96.md</b><span>这一版：「14」的答案、身份自愈、每帧等了谁</span></a>
+  <a href="交接_b95.md"><b>交接_b95.md</b><span>上一版：固件是手机的不是 Duo 的、备份/恢复固件</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 42/43 节 = 这两轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b96.patch"><b>idroid-duo-v0.9-min-b96.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="check_modes.py"><b>check_modes.py</b><span>离线比对：内核发布的模式与 macOS 路径是否一致</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>

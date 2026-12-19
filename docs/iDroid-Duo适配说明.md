@@ -4904,3 +4904,51 @@ ikernel: touches: 185 moves in 1018 ms; … longest gap 200.3 ms
 ★ 只改 app ⇒ **不用重装固件**。
 ★ 接下来：设置里**切到「iPhone Duo」**并让 app 从 Apple 下载 13.4 GB 的固件（**卸载前先备份**），
 然后开机看：布局是不是 iPhone 的了、滑动动不动、`frames:` 每秒多少。
+
+## 43. b96：「为什么是 iPhone 14」的答案；每帧等了谁说出来（2026-12-19）
+
+### 43.1 「14」不是巧合，也不是软件伪装
+
+- app 的「手机」= **上游 iDroid 的默认目标机 iPhone14,7**：
+  `tools/fwprep/identity.go` 的 `phoneModel`、`tools/fwprep/install.go` 的 `phoneDevice`、
+  `kernel/identity.h` 的默认 `machine`、`kernel/bsd_sysctl.cpp` 的抄写基准，都是它。
+  **上游没有 iPhone 18 的适配**；我们的主线是 Duo（Duo 的一整套是我们自己补的）。
+- 那份日志**确实跑的是 iPhone14,7 的固件**，证据不是「app 里写着 14」，而是
+  `device.txt` 列的是**当前设备的主目录**（`listing(Kernel.home(c))`）：里面有 `root/`、
+  `panel.sock`…（= files/ 顶层 = PHONE 的 home），**没有 `files/device`**（从未选过设备 ⇒ 默认 PHONE）。
+  用户 15:48 的截图已是「iPhone Duo · 当前运行」⇒ **切换发生在采集之后**。
+
+### 43.2 装上 Duo 固件后身份会自愈（可验证）
+
+`tools/fwprep/identity.go` 的 `writeIdentity` 在装固件时写
+`root/System/Library/Caches/idroid/identity`：
+
+```
+machine=iPhone19,4  board=V68  target_type=V68
+os_version=27.2.1   os_build=24B91034
+panel_width=1878   panel_height=2670   panel_ppi=430
+```
+
+- **iPhone14,7 反而删除这个文件**（它是内核的默认）⇒ 手机永远是那套默认值。
+- 内核从那里读身份（`kernel/identity.cpp`）⇒ 机型、系统版本、面板尺寸一起变对
+  ⇒ **布局是 Duo 的、触摸坐标按 1878×2670@430 解释**。
+- app 传的 `--phone-display` 只在 {320,346,390,406,460,520} 点宽里生效 ⇒ 1878 不在内
+  ⇒ **用的正是 identity 文件里的 Duo 尺寸**。
+
+### 43.3 b96 改的
+
+1. **内核**：`--log frames` 下每帧说出**它等了谁、等到了没有**、**上屏时信号了什么**
+   ⇒ 访客的合成器只在上一帧完整后才画下一帧 ⇒ **等不到的事件 = 永远不来的下一帧**。
+2. **app**：设备列表里「iPhone 14」那行标出**「iDroid 的默认机型」**。
+
+### 43.4 交付
+
+| 东西 | 值 |
+|---|---|
+| 版本 | 0.9-66-gDUO / 245 |
+| APK | `IDuo-v0.8-b96.apk` |
+| 补丁 | `idroid-duo-v0.9-min-b96.patch` |
+| 签名 | 与 b72–b95 相同（SHA-256 `dc07d8cc…7839`）⇒ `adb install -r` 覆盖 |
+
+★ 装 Duo 固件前：**先备份**（b95 的入口）⇒ 再**「删除系统」**把手机的系统删掉腾空间
+（Duo 要另下 13.4 GB、安装约需 60 GB）。
