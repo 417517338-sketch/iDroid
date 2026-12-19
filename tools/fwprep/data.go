@@ -17,6 +17,47 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
+// shallowFramebuffer makes the preferences file at `path` ask for an 8-bit framebuffer: the
+// keys CAEnableDeepFramebuffer and CADeviceUseCIF10 are false. The file is read first (it is
+// a binary plist, the one the firmware's own tools write), its other keys are kept, and what
+// it said about those two is said in the log. A file that cannot be read is left as it is: it
+// is the user's own, and the app says what it holds.
+func shallowFramebuffer(path string) error {
+	doc := map[string]any{}
+	switch raw, err := os.ReadFile(path); {
+	case err == nil:
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			fmt.Printf("fwprep: the framebuffer's depth: %s: cannot be read (%v), left as it is\n", path, err)
+			return nil
+		}
+	case os.IsNotExist(err):
+		// A file that is not there is made.
+	default:
+		return err
+	}
+	before := ""
+	for _, k := range []string{"CAEnableDeepFramebuffer", "CADeviceUseCIF10"} {
+		if v, ok := doc[k]; ok {
+			before += fmt.Sprintf(" %s=%v", k, v)
+		}
+	}
+	doc["CAEnableDeepFramebuffer"] = false
+	doc["CADeviceUseCIF10"] = false
+	out, err := plist.Marshal(doc, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, out, 0o644); err != nil {
+		return err
+	}
+	if before == "" {
+		before = " neither key was in it"
+	}
+	fmt.Printf("fwprep: the framebuffer's depth: %s:%s; now CAEnableDeepFramebuffer=false, CADeviceUseCIF10=false\n",
+		path, before)
+	return nil
+}
+
 // prepareData makes what the restore process makes on a device and the firmware image does
 // not carry, in the Data volume (/private/var) of root and beside it. It may run again on
 // a root that has booted (scripts/prepare-data.sh runs it before every boot from a
@@ -109,8 +150,18 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	// without VK_EXT_attachment_feedback_loop_layout cannot, and the display shows its 10-bit
 	// words as 8-bit ones. Also written by the app at every boot (GuestFiles.java), for a
 	// Data volume made before.
-	if err := writePlist(filepath.Join(managed, ".GlobalPreferences.plist"), map[string]any{"CAEnableDeepFramebuffer": false}); err != nil {
-		return err
+	//
+	// It is written in two places: the managed preferences of the user (what a configuration
+	// profile leaves) and the user's own global preferences, which is where Core Animation
+	// looks first. A file that is there is read and its other keys are kept; what it said
+	// about the two keys is said in the log.
+	for _, p := range []string{
+		filepath.Join(managed, ".GlobalPreferences.plist"),
+		filepath.Join(v, "mobile/Library/Preferences/.GlobalPreferences.plist"),
+	} {
+		if err := shallowFramebuffer(p); err != nil {
+			return err
+		}
 	}
 	if err := stageSystemApps(root); err != nil {
 		return err
