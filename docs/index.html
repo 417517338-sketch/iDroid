@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b98</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b99</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -33,82 +33,97 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b98</h1>
-<p class="sub"><b>卡在苹果 logo 的根因找到了：完成信号的唤醒会漏。</b>
-访客其实启动完了（SpringBoard、widget 都在跑），只是<b>合成器的完成线程睡着</b>，画不出下一帧。<br>
-b98 把宿主的三处破绽都堵上：<b>每 4 ms 扫一次环、每条记录都计数、等待有 1 s 上限</b>。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b99</h1>
+<p class="sub"><b>b98 的修复生效了（等待 1 秒就醒、计数在前进），但画面还是停在苹果 logo。</b>
+真正的堵点换了一个：<b>GPU 设备不再完成访客的命令缓冲</b>，于是访客的每个 UI 进程
+都睡在「等完成」上，合成器画不出下一帧。<br>
+b99 给宿主装上<b>看门狗</b>：谁没完成、等的是哪个事件、那个事件到多少了，一行说清。</p>
 
-<div class="ok"><b>与 b72–b97 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b98.apk</code><br>
-<b>不用重装固件</b>（b98 只换 GPU 宿主）。</div>
+<div class="ok"><b>与 b72–b98 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b99.apk</code><br>
+<b>不用重装固件</b>（b99 只换 GPU 宿主，内核里改了一行诊断）。</div>
 
-<h2>证据：访客没卡住，是它不出帧</h2>
+<h2>pkg98 的证据：b98 生效了，可完成回执没有来</h2>
+<pre>a wait for completions held 1000 ms (18201 backboardd): the count was 15, now 15   ← 上限生效
+a queue's ring took a record (18201 backboardd): the count is 15                   ← 环在被读
+a wait for completions held 1000 ms (18201 backboardd): the count was 27, now 27   ← 计数卡住
+the GPU: 18201 backboardd: 4 command buffers in 1.38 s, 0.1 ms of the GPU's time ← 只干了开头
+the GPU: 18201 backboardd: 2 command buffers in 22.14 s … 2 render passes, 4 draws</pre>
 <ul>
-<li>访客的进程都开了：<b>SpringBoard</b>、chronod、FitnessWidget、WeatherWidget、
-    GeneralMapsWidget、Spotlight、DockFolderView；</li>
-<li>内核：<code>the guest has made 227027 traps</code>、<code>read the clock 46116 times</code>；</li>
-<li>宿主把帧<b>交到了 app</b>（<code>frames to the app</code>）⇒ 链路是通的，卡的是<b>帧的来源</b>。</li>
+<li>唤醒<b>不再漏</b>（1 秒必醒）、计数<b>在前进</b> ⇒ <b>b98 的修复是有效的</b>；</li>
+<li>但完成计数<b>停在 27</b> ⇒ <b>设备不再写完成记录</b>；
+    唤醒再准也等不来没有的完成；</li>
+<li>运行时的周期计数（每 60 秒）整场<b>没有再写</b> ⇒ 运行时（Rust 库）的线程被卡住。</li>
 </ul>
 
-<h2>卡在哪：等 GPU 的「完成」等了几秒到几分钟</h2>
-<pre>gpu calls: 3 in 174457 ms took 10.2 ms … longest selector 0x10c
-gpu-host: calls: 12798 backboardd: 3 in 174.46 s … asleep for completions: 4/0x107:3x32040.4ms
-gpu-host: calls: 18218 MercuryPosterEx: 5 in 8.71 s … asleep for completions: 4/0x107:1x8702.9ms
-the GPU: 12798 backboardd: 2 command buffers in 32.04 s, 0.8 ms of the GPU's time</pre>
+<h2>★ 访客的 UI 进程全都活着，全都在等完成</h2>
+<pre>gpu-host: calls: 22266 Spotlight: 0 in 1.00 s, 0.0 ms here; asleep for completions: 4/0x107:2x2000.2ms
+gpu-host: calls: 20090 chronod:  0 in 1.00 s, 0.0 ms here; asleep for completions: 4/0x107:2x2000.3ms
+gpu-host: calls: 18201 backboardd: 0 in 1.00 s, 0.0 ms here; asleep for completions: 4/0x107:2x2000.1ms
+gpu-host: calls: 22942 DockFolderViewS: 0 in 1.00 s, 0.0 ms here; asleep for completions: 4/0x107:2x2000.2ms</pre>
 <ul>
-<li><code>0x10c</code>（内核）= <code>0x107</code>（宿主）= <b>等完成</b>；</li>
-<li><b>GPU 自己的活儿只有 0.1–0.8 ms</b> ⇒ 慢的不是渲染，是<b>完成信号回访客</b>这一段；</li>
-<li>访客的完成线程就睡在这个调用里 ⇒ 它不醒 ⇒ 合成器永远画不出下一帧 ⇒ <b>停在苹果 logo</b>。</li>
+<li><code>0x107</code> = <b>等完成</b>；每个进程每秒睡满 2×1000 ms；</li>
+<li>SpringBoard / backboardd / Spotlight / Dock / 合成器 / chronod <b>都在</b>；</li>
+<li>内核这一侧<b>没有死锁</b>：<code>frames: swap 1 waits for 1 to reach 1: it came</code>（5 次 swap 全到）。</li>
+</ul>
+<div class="warn">⇒ 画面停在 5 帧（首帧就是苹果 logo），不是访客没启动，是<b>访客的合成器拿不到下一帧</b>。</div>
+
+<h2>访客自己也有几个守护进程走到致命路径（已查清，不必再追）</h2>
+<ul>
+<li>pkg98 有 6 次 <code>guest breakpoint (brk)</code>：崩溃点永远是
+    <code>brk #1; nop</code>，<b>前一条指令永远是 <code>bl</code></b>，且都在函数边界上；</li>
+<li><code>brk #1</code> 在 libsystem_c 的 526 KB 里<b>只有 11 处</b> ⇒ 它是编译器在
+    「<b>调用了一个不返回的函数</b>」之后放的 unreachable 标记 ⇒
+    <b>访客自己调了 abort 之类的函数</b>，走到了它自己的致命路径；</li>
+<li>从日志包的 <code>crash-*-TEXT.bin</code> 里读出的字符串：
+    <code>CoreData: error: fatal: Unable to recover from optimistic locking failure.</code>、
+    <code>__abort() called</code>、<code>atexit.c</code>。</li>
 </ul>
 
-<h2>为什么这个唤醒会漏（三处 ours 的破绽）</h2>
+<h2>b99 改了什么</h2>
 <ol>
-<li><b>完成计数只在「访客还没取走记录」时才加</b>（<code>producer != consumer</code>）——
-    访客自己的 reader 会<b>先</b>取走记录 ⇒ 这次唤醒被漏 ⇒ 访客永远不醒。</li>
-<li><b>宿主只在设备 raise 时才扫环</b>，而设备<b>只在访客 arm 了那个环时才 raise</b>
-    （上游 device.rs：<i>raises the ring's vector where the guest armed it</i>）。
-    完成正好落在「取走之后、arm 之前」的缝里 ⇒ <b>raise 不来 ⇒ 没人扫</b>。</li>
-<li><b>访客那次等待没有上限</b> ⇒ 一旦漏掉，就是几分钟。</li>
+<li><b>命令缓冲的内容被记下来</b>（原来只在 <code>--trace</code> 下记）：序号、贴上的时刻、
+    它 <code>wait</code> 的事件与值；</li>
+<li><b>卡住看门狗</b>：一个命令缓冲 <b>5 秒没完成</b>就说一条——
+    <code>backboardd: the command buffer 42 has waited 5003 ms and has not completed
+    (the queue's last one that completed is 27); it waits for the event 1 (object 0x…)
+    to reach 3, which is at 2</code>；</li>
+<li><b>事件有名字了</b>：宿主记住每个进程的对象对应哪个端口，所以那行里的
+    <code>event 1</code> 就是内核日志里 <code>swap N waits for 1</code> 那个 1；</li>
+<li><b>提交环不再只在 <code>-v</code> 下看</b>（看门狗要它）；</li>
+<li>内核：<code>the call before the fault</code> 的目标<b>算对了</b>（原来差 4 字节，
+    所以日志里写的目标是 objc 桩而不是真的目标）。</li>
 </ol>
-<div class="warn">这解释了为什么<b>同一套固件</b>有时 84 帧（pkg95）、有时 16 帧（pkg96）、有时 5 帧（pkg97）：
-这是<b>竞态</b>，不是稳定的回归。★ 本项目<b>没有访客 kext</b>（<code>RgfxAccelerator</code> 服务是我们的内核发的），
-所以上游「设备 raise ⇒ 访客 filter 醒」这条路根本不存在，访客只能靠宿主回答它的等待。</div>
-
-<h2>b98 改了什么（只改 GPU 宿主）</h2>
-<ol>
-<li><b>每 4 ms 扫一次环</b>：有没有 raise 都扫 ⇒ 完成最多 4 ms 被看见。</li>
-<li><b>环上每多一条记录就计一次唤醒</b>：访客先取走记录也不会漏。</li>
-<li><b>等待上限 1 s</b>：到点就用当前计数回答 ⇒ 访客的完成线程醒来自己取走记录、跑完 handler。</li>
-<li><b>不再丢掉非控制向量</b>，并按向量计数。</li>
-<li><b>诊断</b>：<code>a wait for completions held N ms</code>、<code>a queue's ring took a record</code>、
-    <code>the device raised N vector(s)</code>。</li>
-</ol>
+<div class="ok">★ 这一行日志直接分出两种修法：<b>事件还没到那个值</b>（内核/访客的次序问题）
+还是 <b>事件已经到了但设备不放它</b>（运行时的问题）。</div>
 
 <h2>装机后请回答</h2>
 <ol>
 <li><b>进得去桌面了吗</b>？还是停在苹果 logo？</li>
+<li><code>gpu-host.log</code> 里有没有 <code>has not completed</code> 那几行？
+   <b>有的话把整行发来</b>——它一行说清是哪一种；</li>
 <li><code>frames: N swaps in M ms</code> 的 <b>N</b>？</li>
-<li>宿主日志里有没有 <code>a wait for completions held …</code>？最长多少 ms？</li>
-<li>滑动动不动？</li>
 </ol>
 
 <h2>离线验收（全过）</h2>
-<pre>版本 0.9-68-gDUO / 247        签名与 b72–b97 相同（SHA-256 dc07d8cc…7839）
-libgpuhost.so 是我们的（b98 的三处修复在里面）  libreims_vgpu.so / Metal bundle 是官方 v0.9 的
+<pre>版本 0.9-69-gDUO / 248        签名与 b72–b98 相同
+libgpuhost.so 是我们的（b99 的看门狗在里面）  libreims_vgpu.so / Metal bundle 是官方 v0.9 的
 宿主的 usage 仍是 0x103
-内核：b96 的等待/信号诊断 + b94/b93 的全部字符串
-app：备份/恢复固件 + 父目录回退 + catch Throwable + 日志说清访客是谁
-宿主：每 4 ms 扫环、每条记录都计数、等待上限 1 s</pre>
+宿主：看门狗说得出「谁没完成、等哪个事件、事件到多少」
+内核：b98 的等待诊断 + b99 的分支目标修正</pre>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b98）</span></a>
-  <a href="IDuo-v0.8-b98.apk"><b>IDuo-v0.8-b98.apk</b><span>APK · 0.9-68-gDUO / 247 · 与 b72–b97 同签名</span></a>
-  <a href="IDuo-v0.8-b97.apk"><b>IDuo-v0.8-b97.apk</b><span>上一版（备份不闪退 + 日志说清访客）· 0.9-67-gDUO / 246</span></a>
-  <a href="IDuo-v0.8-b96.apk"><b>IDuo-v0.8-b96.apk</b><span>b96（每帧说等谁）· 0.9-66-gDUO / 245</span></a>
-  <a href="交接_b98.md"><b>交接_b98.md</b><span>这一版：苹果 logo 卡住的根因与三处修复</span></a>
-  <a href="交接_b97.md"><b>交接_b97.md</b><span>上一版：窗口是对的、访客一直就是 Duo、备份不闪退</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 44/45 节 = 这两轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b98.patch"><b>idroid-duo-v0.9-min-b98.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b99）</span></a>
+  <a href="IDuo-v0.8-b99.apk"><b>IDuo-v0.8-b99.apk</b><span>APK · 0.9-69-gDUO / 248 · 与 b72–b98 同签名</span></a>
+  <a href="IDuo-v0.8-b98.apk"><b>IDuo-v0.8-b98.apk</b><span>上一版（唤醒不再漏、等待 1 s 上限）· 0.9-68-gDUO / 247</span></a>
+  <a href="交接_b99.md"><b>交接_b99.md</b><span>这一版：设备为什么不再完成命令缓冲</span></a>
+  <a href="交接_b98.md"><b>交接_b98.md</b><span>上一版：唤醒会漏的三处破绽</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 46 节 = 这一轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b99.patch"><b>idroid-duo-v0.9-min-b99.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="whoimage.py"><b>whoimage.py</b><span>离线：把访客地址定位到缓存里的镜像</span></a>
+  <a href="logdis.py"><b>logdis.py</b><span>离线：把日志里的指令还原成反汇编</span></a>
+  <a href="dis.py"><b>dis.py</b><span>离线：反汇编 crash-*-TEXT.bin 的任意偏移</span></a>
+  <a href="fatalstr.py"><b>fatalstr.py</b><span>离线：从 crash 镜像里读出致命错误的消息</span></a>
   <a href="check_modes.py"><b>check_modes.py</b><span>离线比对：内核发布的模式与 macOS 路径是否一致</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>

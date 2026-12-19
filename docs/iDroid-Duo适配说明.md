@@ -5067,3 +5067,84 @@ gpu-host: calls: 18218 MercuryPosterEx: 5 in 8.71 s … asleep for completions: 
 | 签名 | 与 b72–b97 相同（SHA-256 `dc07d8cc…7839`）⇒ `adb install -r` 覆盖 |
 
 ★ 只改 GPU 宿主 ⇒ **不用重装固件**。
+
+## 46. b99：设备不再完成访客的命令缓冲（pkg98 的判读）
+
+### 46.1 b98 生效了，但完成回执根本没有
+
+pkg98（b98 装机，2026-12-19 17:30 采集）的宿主日志：
+
+```
+a wait for completions held 1000 ms (18201 backboardd): the count was 15, now 15   ← 1 秒上限生效
+a queue's ring took a record (18201 backboardd): the count is 15                    ← 环在被读
+a wait for completions held 1000 ms (18201 backboardd): the count was 27, now 27   ← 计数卡住
+the GPU: 18201 backboardd: 4 command buffers in 1.38 s, 0.1 ms of the GPU's time  ← 只干了开头
+the GPU: 18201 backboardd: 2 command buffers in 22.14 s … 2 render passes, 4 draws
+```
+
+⇒ **b98 的修复在机械上是对的**（等待 1 秒必醒、环上的记录在前进），
+但**设备的完成计数停在 27**：设备不再写完成记录。唤醒再准，也等不来没有的完成。
+
+★ 旁证：运行时的周期计数（`write_changed_counts`，每 60 秒）**整场没有再写**
+⇒ 运行时（Rust 的 reims-vgpu）的线程被卡住。
+
+### 46.2 访客的 UI 进程全都活着，全都睡在「等完成」上
+
+```
+gpu-host: calls: 22266 Spotlight: 0 in 1.00 s … asleep for completions: 4/0x107:2x2000.2ms
+gpu-host: calls: 20090 chronod:  0 in 1.00 s … asleep for completions: 4/0x107:2x2000.3ms
+gpu-host: calls: 18201 backboardd: 0 in 1.00 s … asleep for completions: 4/0x107:2x2000.1ms
+gpu-host: calls: 22942 DockFolderViewS: 0 in 1.00 s … asleep for completions: 4/0x107:2x2000.2ms
+```
+
+- `0x107` = **等完成**（`kRgfxAccelMethodWaitCompletions`）；每个进程每秒睡满 2×1000 ms。
+- SpringBoard / backboardd / Spotlight / Dock / 合成器 / chronod **都在**。
+- 内核这一侧**没有死锁**：`frames: swap N waits for 1 to reach 1: it came`（5 次 swap 全到）。
+
+⇒ 画面停在 5 帧（首帧就是苹果 logo），不是访客没启动，是**访客的合成器拿不到下一帧**。
+
+### 46.3 访客自己的守护进程走到致命路径（这一条链已查清）
+
+pkg98 有 6 次 `guest breakpoint (brk)`。判读（可复核）：
+
+1. 崩溃点永远是 `brk #1; nop`，**前一条指令永远是 `bl`**，且都在函数边界上（`brk` 后紧跟下一个函数的序言）。
+2. `brk #1` 在 libsystem_c 的 526 KB 里**只有 11 处** ⇒ 它是编译器在
+   「**调用了一个不返回的函数**」之后放的 unreachable 标记（`__builtin_unreachable`）。
+   ⇒ **访客自己调了 abort 之类的函数**，走到了它自己的致命路径，不是被我们弄崩的。
+3. 从日志包的 `crash-*-TEXT.bin` 里读出的字符串（离线，见 `tools/fatalstr.py`）：
+   - CoreData：`CoreData: error: fatal: Unable to recover from optimistic locking failure.`
+   - libsystem_c（chronod 崩的那处附近）：`__abort() called`、`atexit_register`、`atexit.c`
+4. 其余：assetsd（PhotoLibraryServices，两次同址）、tccd、ScreenTimeAgent、MercuryPosterExtension。
+5. ★ `the call before the fault` 的目标**算错了 4 字节**（`target = lr + imm`，应为 `(lr-4) + imm`）
+   ⇒ 日志里写的目标是 objc 桩而不是真的目标（b99 已修）。
+
+### 46.4 b99 改的
+
+`gpu/host/gpu-host.cpp`：
+
+1. **命令缓冲的内容被记下来**（原来只在 `--trace` 下记）：序号、贴上的时刻、它 `wait` 的事件（op tag 6）与值。
+2. **卡住看门狗**（`report_stalled`）：一个命令缓冲 **5 秒没完成**就说一条：
+
+   ```
+   backboardd: the command buffer 42 has waited 5003 ms and has not completed (the queue's last one that completed is 27); it waits for the event 1 (object 0x…) to reach 3, which is at 2
+   ```
+
+   - `the queue's last one that completed is 27` = 设备停在 27 号完成上；
+   - `the event 1 … to reach 3, which is at 2` = **事件还没到那个值**（内核/访客的次序问题）
+     还是 **已经到了但设备不放它**（运行时的问题）——两种情况的修法完全不同。
+3. **事件有名字了**（`Client::event_names`）：宿主记住每个进程的对象对应哪个端口名，
+   所以那行里的 `event 1` 就是内核日志里 `swap N waits for 1` 那个 1。
+4. **提交环不再只在 `-v` 下看**（看门狗要它）。
+
+`kernel/signals.cpp`：`the call before the fault` 的目标**从分支自己的地址算**（修正 4 字节）。
+
+### 46.5 交付
+
+| 东西 | 值 |
+|---|---|
+| 版本 | 0.9-69-gDUO / 248 |
+| APK | `IDuo-v0.8-b99.apk` |
+| 补丁 | `idroid-duo-v0.9-min-b99.patch` |
+| 签名 | 与 b72–b98 相同 ⇒ `adb install -r` 覆盖 |
+
+★ 只改 GPU 宿主与内核的一行诊断 ⇒ **不用重装固件**。
