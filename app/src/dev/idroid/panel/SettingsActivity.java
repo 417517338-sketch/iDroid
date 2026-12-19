@@ -334,7 +334,8 @@ public final class SettingsActivity extends Activity {
         for (Device d : Device.listed()) {
             boolean now = d == current;
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "")
-                    + (d.installed(this) ? " · " + getString(R.string.settings_firmware_installed_short) : "");
+                    + (d.installed(this) ? " · " + getString(R.string.settings_firmware_installed_short) : "")
+                    + (d == Device.PHONE ? " · " + getString(R.string.settings_device_phone_note) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
         if (current == Device.MAC) {

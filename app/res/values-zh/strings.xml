@@ -341,4 +341,5 @@
     <string name="settings_firmware_backup_failed">固件没能复制：%1$s</string>
     <string name="settings_firmware_no_picker">这台设备没有目录选择器。</string>
     <string name="settings_firmware_installed_short">固件已安装</string>
+    <string name="settings_device_phone_note">iDroid 的默认机型</string>
 </resources>

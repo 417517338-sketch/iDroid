@@ -1971,10 +1971,24 @@ void* show_swaps(void*) {
     }
     const bool trace_frames = log_on(Log::kFrames);
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
-    for (const SwapEvent& e : swap.waits)
-      if (!gpu::event_wait(e.name, e.value, kSwapWaitMs))
+    for (const SwapEvent& e : swap.waits) {
+      const bool came = gpu::event_wait(e.name, e.value, kSwapWaitMs);
+      // What the frame waited for, and whether it came: the guest's compositor starts its next
+      // frame only when the one before is whole, so a wait that never comes is a frame that
+      // never follows.
+      if (trace_frames)
+        logf("frames: swap %u waits for %llu to reach %llu: %s", swap.id,
+             (unsigned long long)e.name, (unsigned long long)e.value, came ? "it came" : "it did not come");
+      if (!came)
         ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
              (unsigned long long)e.name, (unsigned long long)e.value);
+    }
+    if (trace_frames && !swap.signals.empty()) {
+      logf("frames: swap %u signals %zu event(s):", swap.id, swap.signals.size());
+      for (const SwapEvent& e : swap.signals)
+        logf("frames: swap %u signals %llu to reach %llu", swap.id, (unsigned long long)e.name,
+             (unsigned long long)e.value);
+    }
     bool copied = false;
     // A swap put together here is a copy as well, made before it is shown: the swap before's
     // surfaces are off the glass as the copy starts. (The compositor's next frame, which the
