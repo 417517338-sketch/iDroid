@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid × iPhone Duo × 小米 18 Fold —— b97</title>
+<title>iDroid × iPhone Duo × 小米 18 Fold —— b98</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
          max-width: 780px; margin: 0 auto; padding: 22px 16px 60px; color: #1c1c1e;
@@ -33,94 +33,82 @@
 </head>
 <body>
 
-<h1>iDroid × iPhone Duo × 小米 18 Fold —— b97</h1>
-<p class="sub"><b>窗口是对的：访客一直就是 Duo。</b>「装上 Duo 固件后画面一样」是必然的——
-日志证明它 <b>12-18 14:43</b> 就已经在跑 Duo，今天 16:00 那次只是重装了一遍。<br>
-b97 还修好了<b>「备份固件」点「使用该文件夹」闪退</b>，并让<b>日志自己说清楚访客是谁</b>。</p>
+<h1>iDroid × iPhone Duo × 小米 18 Fold —— b98</h1>
+<p class="sub"><b>卡在苹果 logo 的根因找到了：完成信号的唤醒会漏。</b>
+访客其实启动完了（SpringBoard、widget 都在跑），只是<b>合成器的完成线程睡着</b>，画不出下一帧。<br>
+b98 把宿主的三处破绽都堵上：<b>每 4 ms 扫一次环、每条记录都计数、等待有 1 s 上限</b>。</p>
 
-<div class="ok"><b>与 b72–b96 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b97.apk</code><br>
-<b>不用重装固件</b>（b97 只改 app）。</div>
+<div class="ok"><b>与 b72–b97 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b98.apk</code><br>
+<b>不用重装固件</b>（b98 只换 GPU 宿主）。</div>
 
-<h2>证据：访客一直就是 Duo</h2>
-<ol>
-<li>从 <b>pkg78b（12-18 14:43）</b> 到 <b>pkg96</b> 的<b>每一个</b>日志包的 ikernel.log 都有
-    <code>panel link on …/files/duo/panel.sock</code> ⇒ 一次也没回去过；</li>
-<li>显示时序就是 Duo 内屏：<code>the timing is published: 1878 x 2670 at 120 Hz</code>、
-    <code>Active=1878 / 2670</code>、帧缓冲 <code>1878x2670</code>；</li>
-<li>pkg93/94/95 的 fwprep.log 完全相同（<code>system took 55.455s</code>），mtime <b>12-18 14:41:39</b>
-    ⇒ Duo 固件 <b>12 月 18 日下午第一次装</b>；pkg96 的不同（<code>59.244s</code>），mtime <b>12-19 16:00:07</b>
-    ⇒ 今天 16:00 是<b>重装</b>。</li>
-</ol>
-<div class="warn"><b>并纠正 b96 的一个错误结论</b>：b96 说「当前跑的是 iPhone14,7 的固件」，
-依据是 device.txt 清单里有 <code>root/</code> 没有 <code>duo/</code>。错在
-<code>LogShare.listing()</code> 的标题是<b>写死</b>的 <code>"files/:"</code>，
-列的其实是 <b>files/duo/</b>。b97 已修。</div>
-
-<h2>官方 iPhone Duo 的屏幕数据</h2>
-<table>
-<tr><th></th><th>内屏</th><th>外屏</th></tr>
-<tr><td>尺寸</td><td>7.6 英寸</td><td>5.4 英寸</td></tr>
-<tr><td>分辨率</td><td><b>1878 × 2670</b></td><td>1398 × 2034</td></tr>
-<tr><td>像素密度</td><td><b>430 ppi</b></td><td>460 ppi</td></tr>
-<tr><td>刷新率</td><td>ProMotion ≤ 120 Hz</td><td>同左</td></tr>
-<tr><td>其他</td><td>P3 广色域、HDR、动态岛、常亮</td><td>同左</td></tr>
-</table>
+<h2>证据：访客没卡住，是它不出帧</h2>
 <ul>
-<li>圆角在标准矩形内（官方原文）⇒ 不用切圆角；A20 Pro，6 核 CPU / 7 核 GPU。</li>
-<li>规格页 <a href="https://apple.com/hk/iphone-duo/specs/">apple.com/hk/iphone-duo/specs</a>，
-    支持页 <a href="https://support.apple.com/en-euro/148588">support.apple.com/en-euro/148588</a>。</li>
-<li>⇒ <b>窗口 = 官方内屏，1:1，无拉伸无裁切</b>；@3x ⇒ 逻辑 626×890 pt
-    ⇒ iOS 展开态用宽屏布局 ⇒ <b>截图那种布局很可能就是 Duo's</b>。</li>
+<li>访客的进程都开了：<b>SpringBoard</b>、chronod、FitnessWidget、WeatherWidget、
+    GeneralMapsWidget、Spotlight、DockFolderView；</li>
+<li>内核：<code>the guest has made 227027 traps</code>、<code>read the clock 46116 times</code>；</li>
+<li>宿主把帧<b>交到了 app</b>（<code>frames to the app</code>）⇒ 链路是通的，卡的是<b>帧的来源</b>。</li>
 </ul>
 
-<h2>b97 改了什么（只改 app）</h2>
+<h2>卡在哪：等 GPU 的「完成」等了几秒到几分钟</h2>
+<pre>gpu calls: 3 in 174457 ms took 10.2 ms … longest selector 0x10c
+gpu-host: calls: 12798 backboardd: 3 in 174.46 s … asleep for completions: 4/0x107:3x32040.4ms
+gpu-host: calls: 18218 MercuryPosterEx: 5 in 8.71 s … asleep for completions: 4/0x107:1x8702.9ms
+the GPU: 12798 backboardd: 2 command buffers in 32.04 s, 0.8 ms of the GPU's time</pre>
+<ul>
+<li><code>0x10c</code>（内核）= <code>0x107</code>（宿主）= <b>等完成</b>；</li>
+<li><b>GPU 自己的活儿只有 0.1–0.8 ms</b> ⇒ 慢的不是渲染，是<b>完成信号回访客</b>这一段；</li>
+<li>访客的完成线程就睡在这个调用里 ⇒ 它不醒 ⇒ 合成器永远画不出下一帧 ⇒ <b>停在苹果 logo</b>。</li>
+</ul>
+
+<h2>为什么这个唤醒会漏（三处 ours 的破绽）</h2>
 <ol>
-<li><b>「备份固件」点「使用该文件夹」不闪退</b>：MIUI 的 DocumentsUI 返回的 tree id
-    指向的不是目录 ⇒ <code>createDocument</code> 抛
-    <code>IllegalArgumentException: Parent document isn't a directory</code>，
-    而旧的代码只 catch <code>IOException</code> ⇒ 闪退。
-    现在：tree 不是目录就改用<b>父目录</b>，并且 catch <code>Throwable</code> ⇒ <b>任何失败都只是 Toast</b>。</li>
-<li><b>日志自证</b>：device.txt 头部加
-    <code>- Guest: iPhone Duo (iPhone19,4), home files/duo/, firmware installed</code>；
-    清单标题改成真实家目录（<code>files/duo/:</code>），不再一律写 <code>files/:</code>。</li>
+<li><b>完成计数只在「访客还没取走记录」时才加</b>（<code>producer != consumer</code>）——
+    访客自己的 reader 会<b>先</b>取走记录 ⇒ 这次唤醒被漏 ⇒ 访客永远不醒。</li>
+<li><b>宿主只在设备 raise 时才扫环</b>，而设备<b>只在访客 arm 了那个环时才 raise</b>
+    （上游 device.rs：<i>raises the ring's vector where the guest armed it</i>）。
+    完成正好落在「取走之后、arm 之前」的缝里 ⇒ <b>raise 不来 ⇒ 没人扫</b>。</li>
+<li><b>访客那次等待没有上限</b> ⇒ 一旦漏掉，就是几分钟。</li>
+</ol>
+<div class="warn">这解释了为什么<b>同一套固件</b>有时 84 帧（pkg95）、有时 16 帧（pkg96）、有时 5 帧（pkg97）：
+这是<b>竞态</b>，不是稳定的回归。★ 本项目<b>没有访客 kext</b>（<code>RgfxAccelerator</code> 服务是我们的内核发的），
+所以上游「设备 raise ⇒ 访客 filter 醒」这条路根本不存在，访客只能靠宿主回答它的等待。</div>
+
+<h2>b98 改了什么（只改 GPU 宿主）</h2>
+<ol>
+<li><b>每 4 ms 扫一次环</b>：有没有 raise 都扫 ⇒ 完成最多 4 ms 被看见。</li>
+<li><b>环上每多一条记录就计一次唤醒</b>：访客先取走记录也不会漏。</li>
+<li><b>等待上限 1 s</b>：到点就用当前计数回答 ⇒ 访客的完成线程醒来自己取走记录、跑完 handler。</li>
+<li><b>不再丢掉非控制向量</b>，并按向量计数。</li>
+<li><b>诊断</b>：<code>a wait for completions held N ms</code>、<code>a queue's ring took a record</code>、
+    <code>the device raised N vector(s)</code>。</li>
 </ol>
 
-<h2>还没解决的（下一轮）</h2>
+<h2>装机后请回答</h2>
 <ol>
-<li>访客<b>大部分时间不画</b>（长空档 173 秒）——b96 的 <code>frames: swap N waits for …</code>
-    诊断还没装机取数；</li>
-<li><b>滑动没反应</b>——触摸到了内核（185 moves / 1018 ms），访客不滚；</li>
-<li>帧缓冲仍是 float 40 MB，不是 8-bit BGRA。</li>
-</ol>
-
-<h2>装机后请回答六件事</h2>
-<ol>
-<li><b>画面</b>（截图）：还是 iPhone 14 的布局，还是 Duo 的宽屏布局？</li>
-<li><b>滑动</b>能动了没有？</li>
-<li><code>frames: swap N waits for …</code>：<code>it came</code> 还是 <code>it did not come</code>？</li>
-<li><code>frames: N swaps in M ms</code> 的 N 是多少？</li>
-<li>访客 surface 还是 552 还是 BGRA8？</li>
-<li>备份固件：点「使用该文件夹」还闪退吗？</li>
+<li><b>进得去桌面了吗</b>？还是停在苹果 logo？</li>
+<li><code>frames: N swaps in M ms</code> 的 <b>N</b>？</li>
+<li>宿主日志里有没有 <code>a wait for completions held …</code>？最长多少 ms？</li>
+<li>滑动动不动？</li>
 </ol>
 
 <h2>离线验收（全过）</h2>
-<pre>版本 0.9-67-gDUO / 246        签名与 b72–b96 相同（SHA-256 dc07d8cc…7839）
-libgpuhost.so 是我们的          libreims_vgpu.so / Metal bundle 是官方 v0.9 的
+<pre>版本 0.9-68-gDUO / 247        签名与 b72–b97 相同（SHA-256 dc07d8cc…7839）
+libgpuhost.so 是我们的（b98 的三处修复在里面）  libreims_vgpu.so / Metal bundle 是官方 v0.9 的
 宿主的 usage 仍是 0x103
 内核：b96 的等待/信号诊断 + b94/b93 的全部字符串
 app：备份/恢复固件 + 父目录回退 + catch Throwable + 日志说清访客是谁
-fwprep：偏好在 job 里每次都写</pre>
+宿主：每 4 ms 扫环、每条记录都计数、等待上限 1 s</pre>
 
 <h2>下载</h2>
 <div class="dl">
-  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b97）</span></a>
-  <a href="IDuo-v0.8-b97.apk"><b>IDuo-v0.8-b97.apk</b><span>APK · 0.9-67-gDUO / 246 · 与 b72–b96 同签名</span></a>
-  <a href="IDuo-v0.8-b96.apk"><b>IDuo-v0.8-b96.apk</b><span>上一版（b96，每帧说等谁）· 0.9-66-gDUO / 245 · 同签名</span></a>
-  <a href="IDuo-v0.8-b95.apk"><b>IDuo-v0.8-b95.apk</b><span>b95（固件备份/恢复）· 0.9-65-gDUO / 244 · 同签名</span></a>
-  <a href="交接_b97.md"><b>交接_b97.md</b><span>这一版：窗口是对的、访客一直就是 Duo、备份不闪退</span></a>
-  <a href="交接_b96.md"><b>交接_b96.md</b><span>上一版：「14」的答案、身份自愈、每帧等了谁</span></a>
-  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 43/44 节 = 这两轮）</span></a>
-  <a href="idroid-duo-v0.9-min-b97.patch"><b>idroid-duo-v0.9-min-b97.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
+  <a href="IDuo-latest.apk"><b>IDuo-latest.apk</b><span>固定地址，永远是最新的一版（现在 = b98）</span></a>
+  <a href="IDuo-v0.8-b98.apk"><b>IDuo-v0.8-b98.apk</b><span>APK · 0.9-68-gDUO / 247 · 与 b72–b97 同签名</span></a>
+  <a href="IDuo-v0.8-b97.apk"><b>IDuo-v0.8-b97.apk</b><span>上一版（备份不闪退 + 日志说清访客）· 0.9-67-gDUO / 246</span></a>
+  <a href="IDuo-v0.8-b96.apk"><b>IDuo-v0.8-b96.apk</b><span>b96（每帧说等谁）· 0.9-66-gDUO / 245</span></a>
+  <a href="交接_b98.md"><b>交接_b98.md</b><span>这一版：苹果 logo 卡住的根因与三处修复</span></a>
+  <a href="交接_b97.md"><b>交接_b97.md</b><span>上一版：窗口是对的、访客一直就是 Duo、备份不闪退</span></a>
+  <a href="iDroid-Duo适配说明.md"><b>iDroid-Duo适配说明.md</b><span>正式说明文档（第 44/45 节 = 这两轮）</span></a>
+  <a href="idroid-duo-v0.9-min-b98.patch"><b>idroid-duo-v0.9-min-b98.patch</b><span>以 upstream v0.9 (aece28c) 为基线的完整补丁</span></a>
   <a href="check_modes.py"><b>check_modes.py</b><span>离线比对：内核发布的模式与 macOS 路径是否一致</span></a>
   <a href="交接_b72-恢复.md"><b>交接_b72-恢复.md</b><span>崩溃后怎么把现场重建回来（完整配方）</span></a>
   <a href="rebuild_env.sh"><b>rebuild_env.sh</b><span>一条命令重建环境（工具链 + 仓库 + 构建）</span></a>

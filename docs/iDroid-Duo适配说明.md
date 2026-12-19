@@ -5013,3 +5013,57 @@ b97 已修：标题写真实路径，device.txt 头部加「访客是谁」。
 | 签名 | 与 b72–b96 相同（SHA-256 `dc07d8cc…7839`）⇒ `adb install -r` 覆盖 |
 
 ★ 只改 app ⇒ **不用重装固件**。
+
+## 45. b98：卡在苹果 logo 的根因——完成信号的唤醒会漏（2026-12-19）
+
+### 45.1 现象与判定
+
+用户：装 b97 开机后**一直卡在苹果 logo**，进不去系统（pkg97）。
+
+**访客其实启动完了**：SpringBoard / chronod / 各种 widget / Spotlight / Dock 都开了，
+内核记着 `227027 traps`、`46116 次读时钟`，宿主也**把帧交到了 app**。
+⇒ 不是启动失败，是**访客不出帧**：合成器的完成线程睡着，画面停在第一帧。
+
+### 45.2 卡在哪（b96 的诊断第一次直接指到它）
+
+```
+gpu calls: 3 in 174457 ms took 10.2 ms … longest selector 0x10c
+gpu-host: calls: 12798 backboardd: 3 in 174.46 s … asleep for completions: 4/0x107:3x32040.4ms
+gpu-host: calls: 18218 MercuryPosterEx: 5 in 8.71 s … asleep for completions: 4/0x107:1x8702.9ms
+```
+
+- `0x10c`（内核）= `0x107`（宿主）= **等完成**（`kRgfxAccelMethodWaitCompletions`）。
+- **GPU 自己的活儿 0.1–0.8 ms** ⇒ 慢的不是渲染，是**完成信号回访客**这一段。
+- 访客的完成线程（bundle 的 `RgfxCompletionThread`）睡在这个调用里 ⇒ 它不醒 ⇒ 合成器不出帧。
+
+### 45.3 三处 ours 的破绽（唤醒会漏）
+
+1. **宿主的完成计数只在「访客还没取走记录」时才加**（`if (producer != load64(complete + kConsumer))`）。
+   访客自己的 reader 会**先**取走记录 ⇒ 这次唤醒被漏 ⇒ 访客永远不醒。
+2. **宿主只在设备 raise 时才扫环**；而设备**只在访客 arm 了那个环时才 raise**
+   （上游 device.rs：`raises the ring's vector where the guest armed it`）。
+   完成落在「取走之后、arm 之前」的缝里 ⇒ **raise 不来 ⇒ 没人扫 ⇒ 卡死**。
+   ★ 这解释了同固件下 **pkg95=84 帧 / pkg96=16 帧 / pkg97=5 帧** 的巨大波动：竞态，不是回归。
+3. **访客那次等待没有上限** ⇒ 一旦漏掉就是几分钟。
+
+★ 另注：本项目**没有访客 kext**（`RgfxAccelerator` 服务是我们的内核发的），
+所以上游「设备 raise ⇒ 访客 filter 醒」这条路不存在，访客只能靠宿主回答它的等待。
+
+### 45.4 b98 改的（只改 GPU 宿主）
+
+1. **每 4 ms 扫一次环**（`kRingPollMs`）：有没有 raise 都扫 ⇒ 完成最多 4 ms 被看见。
+2. **环上每多一条记录就计一次唤醒**（去掉 `producer != consumer`）⇒ 访客先取走也不漏。
+3. **等待上限 1 s**（`kWaitLimitMs`）：到点用当前计数回答 ⇒ 访客自己把记录取走、跑完 handler。
+4. **不再丢掉非控制向量**（`raise()`），并按向量计数。
+5. **诊断**：`a wait for completions held N ms`、`a queue's ring took a record`、`the device raised N vector(s)`。
+
+### 45.5 交付
+
+| 东西 | 值 |
+|---|---|
+| 版本 | 0.9-68-gDUO / 247 |
+| APK | `IDuo-v0.8-b98.apk` |
+| 补丁 | `idroid-duo-v0.9-min-b98.patch` |
+| 签名 | 与 b72–b97 相同（SHA-256 `dc07d8cc…7839`）⇒ `adb install -r` 覆盖 |
+
+★ 只改 GPU 宿主 ⇒ **不用重装固件**。
