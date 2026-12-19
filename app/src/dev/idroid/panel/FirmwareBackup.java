@@ -167,13 +167,13 @@ final class FirmwareBackup {
     /** The children of a document in the tree, by name. */
     private static Map<String, Uri> children(ContentResolver r, Uri tree, Uri parent) {
         Map<String, Uri> out = new HashMap<>();
-        String id = docId(tree);
+        String parentDocument = docId(tree);
         try {
-            id = DocumentsContract.getDocumentId(parent);
+            parentDocument = DocumentsContract.getDocumentId(parent);
         } catch (RuntimeException e) {
             // the tree's own id
         }
-        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id);
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentDocument);
         try (Cursor c = r.query(children, new String[] {
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null)) {
