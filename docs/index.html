@@ -35,7 +35,7 @@
 
 <h1>iDroid × iPhone Duo × 小米 18 Fold —— b97</h1>
 <p class="sub"><b>窗口是对的：访客一直就是 Duo。</b>「装上 Duo 固件后画面一样」是必然的——
-日志证明它 13:5x 就已经在跑 Duo，16:00 那次只是重装了一遍。<br>
+日志证明它 <b>12-18 14:43</b> 就已经在跑 Duo，今天 16:00 那次只是重装了一遍。<br>
 b97 还修好了<b>「备份固件」点「使用该文件夹」闪退</b>，并让<b>日志自己说清楚访客是谁</b>。</p>
 
 <div class="ok"><b>与 b72–b96 同签名</b>，直接覆盖安装：<code>adb install -r IDuo-v0.8-b97.apk</code><br>
@@ -43,12 +43,13 @@ b97 还修好了<b>「备份固件」点「使用该文件夹」闪退</b>，并
 
 <h2>证据：访客一直就是 Duo</h2>
 <ol>
-<li>每个日志包的 ikernel.log 都有
-    <code>panel link on …/files/duo/panel.sock</code> ⇒ 从 <b>pkg93（14:15）</b> 起就在 Duo 的家目录跑；</li>
+<li>从 <b>pkg78b（12-18 14:43）</b> 到 <b>pkg96</b> 的<b>每一个</b>日志包的 ikernel.log 都有
+    <code>panel link on …/files/duo/panel.sock</code> ⇒ 一次也没回去过；</li>
 <li>显示时序就是 Duo 内屏：<code>the timing is published: 1878 x 2670 at 120 Hz</code>、
     <code>Active=1878 / 2670</code>、帧缓冲 <code>1878x2670</code>；</li>
-<li>pkg93/94/95 的 fwprep.log 完全相同（<code>system took 55.455s</code>）⇒ 第一次安装在 <b>13:5x</b>；
-    pkg96 的不同（<code>59.244s</code>）⇒ 16:00 那次是<b>重装</b>。</li>
+<li>pkg93/94/95 的 fwprep.log 完全相同（<code>system took 55.455s</code>），mtime <b>12-18 14:41:39</b>
+    ⇒ Duo 固件 <b>12 月 18 日下午第一次装</b>；pkg96 的不同（<code>59.244s</code>），mtime <b>12-19 16:00:07</b>
+    ⇒ 今天 16:00 是<b>重装</b>。</li>
 </ol>
 <div class="warn"><b>并纠正 b96 的一个错误结论</b>：b96 说「当前跑的是 iPhone14,7 的固件」，
 依据是 device.txt 清单里有 <code>root/</code> 没有 <code>duo/</code>。错在

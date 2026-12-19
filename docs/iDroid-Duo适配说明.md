@@ -4959,12 +4959,14 @@ panel_width=1878   panel_height=2670   panel_ppi=430
 
 用户报告「从 app 内入口装上 Duo 固件后，画面与之前一样」。日志证明：
 
-1. **访客从 pkg93（14:15）起就在 Duo 的家目录里跑**——每个包的 ikernel.log 都有
-   `ikernel: panel link on /data/user/0/dev.idroid.panel/files/duo/panel.sock`；
+1. **从 pkg78b（12-18 14:43）到 pkg96（12-19 16:18），每一个日志包的 ikernel.log 都有**
+   `ikernel: panel link on /data/user/0/dev.idroid.panel/files/duo/panel.sock`（共 19 个包）
+   ⇒ 访客从 12-18 14:43 起就在 Duo 的家目录里跑，一次也没回去过；
 2. **显示时序就是 Duo 内屏**——`the timing is published: 1878 x 2670 at 120 Hz`、
    `its mode: … Active=1878 / 2670, SyncRate=7864320`、帧缓冲 `1878x2670`；
-3. **16:00 那次「装固件」是重装**——pkg93/94/95 的 fwprep.log 完全相同（`system took 55.455s`）
-   ⇒ 第一次安装在 13:5x；pkg96 的 fwprep.log 不同（`system took 59.244s`）⇒ 16:00:07 是第二次。
+3. **今天 16:00 那次「装固件」是重装**——pkg93/94/95 的 fwprep.log 完全相同（`system took 55.455s`），
+   mtime **12-18 14:41:39** ⇒ Duo 固件 12 月 18 日下午第一次装；
+   pkg96 的 fwprep.log 不同（`system took 59.244s`），mtime **12-19 16:00:07** ⇒ 今天是第二次。
 
 ⇒ 「画面与之前一样」是必然的：访客本来就是 Duo，重装固件不改变画面。
 
