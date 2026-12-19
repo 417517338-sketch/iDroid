@@ -344,5 +344,5 @@
     <string name="settings_firmware_backup_failed">The firmware could not be copied: %1$s</string>
     <string name="settings_firmware_no_picker">This device has no directory picker.</string>
     <string name="settings_firmware_installed_short">the firmware is installed</string>
-    <string name="settings_device_phone_note">iDroid's default device</string>
+    <string name="settings_device_phone_note">iDroid\'s default device</string>
 </resources>
