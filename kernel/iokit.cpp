@@ -1536,7 +1536,11 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       return;
     }
     uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
-    const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
+    // A linear image of 64 bits a pixel (8 bytes an element, no plane of its own) is a
+    // 16-bit float one: 'RGhA' (0x52476841) and the format the iOS 27 firmware's extended
+    // framebuffer carries (0x77343061) are two names for it. The shape says it, not the
+    // name: a framebuffer the guest makes is one of the two.
+    const bool rgba16f = lay.bytes_per_element == 8 && lay.plane_count == 0;
     const uint64_t bpp = rgba16f ? 8 : 4;
     const uint64_t row_bytes = uint64_t{w} * bpp;
     uint64_t tail_rows = 0;
